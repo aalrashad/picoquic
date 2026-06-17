@@ -2520,6 +2520,16 @@ size_t picoquic_aead_encrypt_mp(uint8_t* output, const uint8_t* input, size_t in
     return encrypted;
 }
 
+/* BOLT nonce oracle support (debug-only): copy the AEAD static IV (12 bytes) out so
+ * the offline custom counter can be diffed against picoquic's ground-truth nonce.
+ * Read-only — it does not modify the AEAD context or any packet. */
+void picoquic_bolt_aead_get_static_iv(void* aead_context, uint8_t* iv12)
+{
+    if (aead_context != NULL && iv12 != NULL) {
+        ptls_aead_get_iv((ptls_aead_context_t*)aead_context, iv12);
+    }
+}
+
 /* management of version specific salt, for initial packet encryption.
  */
 
