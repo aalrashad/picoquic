@@ -25,6 +25,7 @@
 #include "tls_api.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h> /* BOLT nonce oracle (debug-only logging, env-gated) */
 
 /*
  * Sending logic.
@@ -641,6 +642,82 @@ size_t picoquic_protect_packet(picoquic_cnx_t* cnx,
         send_length = picoquic_aead_encrypt_generic(send_buffer + /* header_length */ h_length,
             bytes + header_length, length - header_length,
             sequence_number, send_buffer, /* header_length */ h_length, aead_context);
+    }
+
+    /* === BOLT nonce oracle (debug-only; gated by env BOLT_NONCE_ORACLE; OFF by default).
+       Pure logging of the ground-truth per-packet 1-RTT nonce inputs (path_id, full pn,
+       pn_offset/length, dcid, local port, reconstructed nonce) so the offline custom
+       counter can be diffed against picoquic instead of guessing the construction. It
+       only READS already-computed values plus the AEAD static IV; it does not modify a
+       single media byte (same guarantee as the keylog hook on this branch). === */
+    {
+        static FILE* bolt_oracle_fp = NULL;
+        static int bolt_oracle_ready = 0;
+        if (bolt_oracle_ready == 0) {
+            const char* bolt_oracle_path = getenv("BOLT_NONCE_ORACLE");
+            if (bolt_oracle_path != NULL && bolt_oracle_path[0] != 0) {
+                bolt_oracle_fp = fopen(bolt_oracle_path, "a");
+            }
+            bolt_oracle_ready = 1;
+        }
+        if (bolt_oracle_fp != NULL && ptype == picoquic_packet_1rtt_protected) {
+            uint8_t bolt_static_iv[12];
+            uint8_t bolt_nonce[12];
+            size_t bolt_dcid_len = (pn_offset >= 1) ? (pn_offset - 1) : 0;
+            uint16_t bolt_lport = 0;
+            size_t bolt_i;
+            picoquic_bolt_aead_get_static_iv(aead_context, bolt_static_iv);
+            memcpy(bolt_nonce, bolt_static_iv, 12);
+            if (cnx->is_multipath_enabled) {
+                uint8_t bolt_pid32[4];
+                picoformat_32(bolt_pid32, (uint32_t)path_x->unique_path_id);
+                for (bolt_i = 0; bolt_i < 4; bolt_i++) bolt_nonce[bolt_i] ^= bolt_pid32[bolt_i];
+            }
+            {
+                uint8_t bolt_pn64[8];
+                picoformat_64(bolt_pn64, sequence_number);
+                for (bolt_i = 0; bolt_i < 8; bolt_i++) bolt_nonce[4 + bolt_i] ^= bolt_pn64[bolt_i];
+            }
+            {
+                struct sockaddr* bolt_la = (struct sockaddr*)&tuple->local_addr;
+                uint8_t* bolt_pport = NULL;
+                if (bolt_la->sa_family == AF_INET) {
+                    bolt_pport = (uint8_t*)&((struct sockaddr_in*)bolt_la)->sin_port;
+                } else if (bolt_la->sa_family == AF_INET6) {
+                    bolt_pport = (uint8_t*)&((struct sockaddr_in6*)bolt_la)->sin6_port;
+                }
+                if (bolt_pport != NULL) {
+                    bolt_lport = (uint16_t)((bolt_pport[0] << 8) | bolt_pport[1]);
+                }
+            }
+            /* fb = CLEARTEXT first byte (this block runs BEFORE header protection
+               at picoquic_protect_packet_header below, so send_buffer[0] is the AEAD
+               AAD first byte). fmask = the header-protection first-byte mask picoquic
+               uses (0x07 when the loss-bit extension is enabled — bits 0x10/0x08 then
+               carry cleartext loss signals — else 0x1f). A decryptor that unmasks 0x1f
+               unconditionally corrupts the AAD when loss-bit is on; the diff pinpoints
+               exactly that. hpsample = the 16-byte header-protection sample (ciphertext,
+               final) at offset pn_sample_start (= pn_offset + 4). */
+            fprintf(bolt_oracle_fp,
+                "ORACLE mp=%d lport=%u upath=%llu pn=%llu pnlen=%zu pnoff=%zu hlen=%zu fb=%02x fmask=%02x dcidlen=%zu dcid=",
+                (int)(cnx->is_multipath_enabled ? 1 : 0), (unsigned)bolt_lport,
+                (unsigned long long)path_x->unique_path_id, (unsigned long long)sequence_number,
+                pn_length, pn_offset, h_length, (unsigned)send_buffer[0], (unsigned)first_mask,
+                bolt_dcid_len);
+            for (bolt_i = 0; bolt_i < bolt_dcid_len; bolt_i++) {
+                fprintf(bolt_oracle_fp, "%02x", send_buffer[1 + bolt_i]);
+            }
+            fprintf(bolt_oracle_fp, " nonce=");
+            for (bolt_i = 0; bolt_i < 12; bolt_i++) {
+                fprintf(bolt_oracle_fp, "%02x", bolt_nonce[bolt_i]);
+            }
+            fprintf(bolt_oracle_fp, " hpoff=%zu hpsample=", pn_sample_start);
+            for (bolt_i = 0; bolt_i < pn_iv_size && (pn_sample_start + bolt_i) < send_buffer_max; bolt_i++) {
+                fprintf(bolt_oracle_fp, "%02x", send_buffer[pn_sample_start + bolt_i]);
+            }
+            fprintf(bolt_oracle_fp, " plen=%zu\n", (size_t)(length - header_length));
+            fflush(bolt_oracle_fp);
+        }
     }
 
     send_length += /* header_length */ h_length;
