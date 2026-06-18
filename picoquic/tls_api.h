@@ -88,8 +88,10 @@ size_t picoquic_aead_encrypt_mp(uint8_t* output, const uint8_t* input, size_t in
 
 /* BOLT nonce oracle (debug-only): read the AEAD static IV (12 bytes) so an offline
  * counter can be diffed against picoquic's ground-truth nonce. Read-only; does not
- * alter any packet. */
+ * alter any packet. COMPILE-GATED by -DBOLT_NONCE_ORACLE (absent from default build). */
+#ifdef BOLT_NONCE_ORACLE
 void picoquic_bolt_aead_get_static_iv(void* aead_context, uint8_t* iv12);
+#endif /* BOLT_NONCE_ORACLE */
 
 uint64_t picoquic_aead_integrity_limit(void* aead_ctx);
 uint64_t picoquic_aead_confidentiality_limit(void* aead_ctx);

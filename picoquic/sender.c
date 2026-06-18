@@ -25,7 +25,9 @@
 #include "tls_api.h"
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h> /* BOLT nonce oracle (debug-only logging, env-gated) */
+#ifdef BOLT_NONCE_ORACLE
+#include <stdio.h> /* BOLT nonce oracle (debug-only logging, compile-gated) */
+#endif /* BOLT_NONCE_ORACLE */
 
 /*
  * Sending logic.
@@ -981,12 +983,17 @@ size_t picoquic_protect_packet(picoquic_cnx_t* cnx,
             sequence_number, send_buffer, /* header_length */ h_length, aead_context);
     }
 
-    /* === BOLT nonce oracle (debug-only; gated by env BOLT_NONCE_ORACLE; OFF by default).
+    /* === BOLT nonce oracle (debug-only; COMPILE-GATED by -DBOLT_NONCE_ORACLE; ABSENT
+       from the default build entirely, so the encrypt hot path is byte-for-byte stock
+       picoquic when the macro is undefined — not merely byte-identical output. When the
+       macro IS defined (analysis build), the block is additionally RUNTIME-gated by env
+       BOLT_NONCE_ORACLE = output file path; unset => fopen never happens, no log.
        Pure logging of the ground-truth per-packet 1-RTT nonce inputs (path_id, full pn,
        pn_offset/length, dcid, local port, reconstructed nonce) so the offline custom
        counter can be diffed against picoquic instead of guessing the construction. It
        only READS already-computed values plus the AEAD static IV; it does not modify a
        single media byte (same guarantee as the keylog hook on this branch). === */
+#ifdef BOLT_NONCE_ORACLE
     {
         static FILE* bolt_oracle_fp = NULL;
         static int bolt_oracle_ready = 0;
@@ -1056,6 +1063,7 @@ size_t picoquic_protect_packet(picoquic_cnx_t* cnx,
             fflush(bolt_oracle_fp);
         }
     }
+#endif /* BOLT_NONCE_ORACLE */
 
     send_length += /* header_length */ h_length;
 
