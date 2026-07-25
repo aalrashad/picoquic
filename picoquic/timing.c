@@ -291,7 +291,25 @@ void picoquic_update_path_rtt(picoquic_cnx_t* cnx, picoquic_path_t* old_path, in
             }
 
             /* reset the period counters */
-            if (pkt_ctx != NULL) {
+            if (pkt_ctx != NULL && pkt_ctx->highest_acknowledged != UINT64_MAX) {
+                /* BOLT H9_RTT_FREEZE_VENDOR_C_001: highest_acknowledged is
+                 * UINT64_MAX only as its own never-acked sentinel. On a
+                 * path's very first RTT sample this commit can race ahead of
+                 * picoquic_find_acked_packet() recording that path's actual
+                 * first acknowledged packet number (frames.c) -- observed
+                 * directly on a plain two-path loopback connection, no WAN
+                 * needed, path-index-general (not specific to any one
+                 * path's latency profile). Copying the sentinel here into
+                 * rtt_packet_previous_period poisons this gate permanently:
+                 * every later call compares a real packet number against
+                 * UINT64_MAX and can never satisfy `>`, so the periodic
+                 * smoothed_rtt/rtt_variant commit below never fires again
+                 * for the rest of the connection's life, even though
+                 * highest_acknowledged itself keeps advancing correctly.
+                 * Skipping the write here (instead of storing the sentinel)
+                 * leaves the gate open for the very next real sample to
+                 * self-correct, rather than latching a permanent freeze.
+                 */
                 old_path->rtt_packet_previous_period = pkt_ctx->highest_acknowledged;
             }
             old_path->nb_rtt_estimate_in_period = 0;
