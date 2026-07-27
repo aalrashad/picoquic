@@ -170,6 +170,24 @@ static int picoquic_is_packet_ack_eliciting(picoquic_packet_t* packet);
 static void picoquic_set_wake_up_from_packet_retransmit(
     picoquic_cnx_t* cnx, picoquic_packet_t* old_p, uint64_t current_time, uint64_t* next_wake_time);
 
+int picoquic_record_path_loss_event(picoquic_path_t* path_x,
+    uint64_t sequence_number, uint64_t highest_acknowledged,
+    uint64_t send_time, uint64_t current_time)
+{
+    int is_new_loss_event = path_x != NULL &&
+        (path_x->last_loss_event_detected == 0 ||
+            ((sequence_number > highest_acknowledged ||
+                highest_acknowledged == UINT64_MAX) &&
+                send_time > path_x->last_loss_event_detected));
+
+    if (is_new_loss_event) {
+        path_x->nb_retransmit++;
+        path_x->last_loss_event_detected = current_time;
+    }
+
+    return is_new_loss_event;
+}
+
 int picoquic_retransmit_needed(picoquic_cnx_t* cnx,
     picoquic_packet_context_enum pc,
     picoquic_path_t* path_x, uint64_t current_time, uint64_t* next_wake_time,
@@ -340,7 +358,7 @@ static size_t picoquic_retransmit_needed_packet(picoquic_cnx_t* cnx, picoquic_pa
             int packet_is_pure_ack = 1;
 
             /* Parse the old packet, queue frames for retransmit, perhaps copy some
-             * frames into the new packet, dequeue from packet queue and if needed
+            * frames into the new packet, dequeue from packet queue and if needed
              * copy to "retransmitted", return old_p = 0 if freed.
              */
             old_p = picoquic_process_lost_packet(cnx, pkt_ctx, old_p, 0, pc, path_x, current_time,
@@ -380,13 +398,9 @@ static size_t picoquic_retransmit_needed_packet(picoquic_cnx_t* cnx, picoquic_pa
     else if (cnx->cnx_state <= picoquic_state_client_ready_start) {
         /* We do not follow the PTO logic before the connection is complete */
         int packet_is_pure_ack;
-        if (old_path != NULL &&
-            (((old_p->sequence_number > pkt_ctx->highest_acknowledged || pkt_ctx->highest_acknowledged == UINT64_MAX) &&
-            old_p->send_time > old_path->last_loss_event_detected) ||
-            old_path->last_loss_event_detected == 0)){
-            old_path->nb_retransmit++;
-            old_path->last_loss_event_detected = current_time;
-        }
+        (void)picoquic_record_path_loss_event(old_path,
+            old_p->sequence_number, pkt_ctx->highest_acknowledged,
+            old_p->send_time, current_time);
         old_p = picoquic_process_lost_packet(cnx, pkt_ctx, old_p, 1, pc, path_x, current_time,
             packet, send_buffer_max, &length, &packet_is_pure_ack, header_length);
         if (old_p == NULL || packet_is_pure_ack) {
@@ -422,8 +436,10 @@ static size_t picoquic_retransmit_needed_packet(picoquic_cnx_t* cnx, picoquic_pa
         else {
             /* We need to send a PTO. */
             int packet_is_pure_ack = 1;
+            uint64_t old_sequence_number = old_p->sequence_number;
+            uint64_t old_send_time = old_p->send_time;
             /* Parse the old packet, queue frames for retransmit, perhaps copy some
-            * frames into the new packet, dequeue from packet queue and if needed
+             * frames into the new packet, dequeue from packet queue and if needed
             * copy to "retransmitted", return old_p = 0 if freed.
             */
             /* TODO: there may be a special case for multipath, in which the
@@ -446,8 +462,9 @@ static size_t picoquic_retransmit_needed_packet(picoquic_cnx_t* cnx, picoquic_pa
                     if (path_x == old_path) {
                         old_path->is_pto_required = 1;
                     }
-                    old_path->nb_retransmit++;
-                    old_path->last_loss_event_detected = current_time;
+                    (void)picoquic_record_path_loss_event(old_path,
+                        old_sequence_number, pkt_ctx->highest_acknowledged,
+                        old_send_time, current_time);
                     if (cnx->is_multipath_enabled && cnx->nb_paths > 1) {
                         picoquic_retransmit_path_packet_queue(cnx, pkt_ctx, current_time);
                     }

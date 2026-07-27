@@ -2043,6 +2043,64 @@ int multipath_cid_retire_test(void)
     return(ret);
 }
 
+/*
+ * A timer expiry can sweep several packets that were all sent before the
+ * same PTO. Those packets are one loss episode, not independent evidence
+ * that the path failed. Counting each packet would cross the path-abandon
+ * threshold during one delayed-ACK burst.
+ */
+int multipath_pto_episode_test(void)
+{
+    int ret = 0;
+    picoquic_cnx_t* cnx;
+    picoquic_quic_t* quic;
+    uint64_t legacy_packet_count = 0;
+    const uint64_t first_send_time = 1000000;
+    const uint64_t first_loss_time = 2000000;
+
+    if (picoquic_test_set_minimal_cnx(&quic, &cnx) != 0) {
+        return -1;
+    }
+
+    cnx->path[0]->nb_retransmit = 0;
+    cnx->path[0]->last_loss_event_detected = 0;
+
+    for (uint64_t i = 0; i < 16; i++) {
+        legacy_packet_count++;
+        (void)picoquic_record_path_loss_event(cnx->path[0],
+            100 + i, UINT64_MAX, first_send_time + i,
+            first_loss_time + i);
+    }
+
+    if (legacy_packet_count <= 9) {
+        DBG_PRINTF("Negative control did not cross the legacy abandon threshold: %" PRIu64,
+            legacy_packet_count);
+        ret = -1;
+    }
+    else if (cnx->path[0]->nb_retransmit != 1) {
+        DBG_PRINTF("One PTO packet sweep counted as %" PRIu64 " loss episodes",
+            cnx->path[0]->nb_retransmit);
+        ret = -1;
+    }
+    else if (picoquic_record_path_loss_event(cnx->path[0],
+        116, UINT64_MAX, first_loss_time + 1, 3000000) != 1 ||
+        cnx->path[0]->nb_retransmit != 2) {
+        DBG_PRINTF("Packet sent after the first PTO did not start the next episode: %" PRIu64,
+            cnx->path[0]->nb_retransmit);
+        ret = -1;
+    }
+    else if (picoquic_record_path_loss_event(cnx->path[0],
+        90, 100, 3000001, 4000000) != 0 ||
+        cnx->path[0]->nb_retransmit != 2) {
+        DBG_PRINTF("Already acknowledged packet started a false loss episode: %" PRIu64,
+            cnx->path[0]->nb_retransmit);
+        ret = -1;
+    }
+
+    picoquic_test_delete_minimal_cnx(&quic, &cnx);
+    return ret;
+}
+
 
 /* 
  * TODO: Unit test of path selection.
