@@ -2125,6 +2125,9 @@ void picoquic_delete_abandoned_paths(picoquic_cnx_t* cnx, uint64_t current_time,
 void picoquic_demote_path(picoquic_cnx_t* cnx, int path_index, uint64_t current_time, uint64_t reason)
 {
     if (!cnx->path[path_index]->path_is_demoted) {
+        picoquic_path_t* demoted_path = cnx->path[path_index];
+        int path_was_available = demoted_path->first_tuple != NULL &&
+            demoted_path->first_tuple->challenge_verified;
         uint64_t demote_timer = cnx->path[path_index]->retransmit_timer;
 
         if (demote_timer < PICOQUIC_INITIAL_MAX_RETRANSMIT_TIMER &&
@@ -2136,7 +2139,27 @@ void picoquic_demote_path(picoquic_cnx_t* cnx, int path_index, uint64_t current_
         cnx->path[path_index]->demotion_time = current_time + 3* demote_timer;
         cnx->path_demotion_needed = 1;
 
-        /* TODO: add suspended callback */
+        /*
+         * Demotion is the scheduling boundary: after this point picoquic no
+         * longer offers the path for media, while physical deletion waits
+         * another three retransmit timers. Report that boundary immediately
+         * so deadline-aware applications can reroute still-live payloads
+         * instead of learning only from the later path_deleted callback.
+         *
+         * A failed re-validation already emitted path_suspended when
+         * picoquic_set_path_challenge cleared challenge_verified. Restricting
+         * this callback to a path that was still available avoids emitting
+         * the same suspension twice.
+         */
+        if (path_was_available && cnx->are_path_callbacks_enabled &&
+            cnx->callback_fn != NULL &&
+            cnx->callback_fn(cnx, demoted_path->unique_path_id, NULL, 0,
+                picoquic_callback_path_suspended, cnx->callback_ctx,
+                demoted_path->app_path_ctx) != 0) {
+            picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_INTERNAL_ERROR,
+                picoquic_frame_type_path_abandon);
+        }
+
         if (cnx->is_multipath_enabled) {
              /* Special case for path 0: we want to reorder the paths so the path[0]
              * is always a valid path.
