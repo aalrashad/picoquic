@@ -709,14 +709,18 @@ int picoquic_find_incoming_path(picoquic_cnx_t* cnx,
                 (tuple = picoquic_create_tuple(path_x, addr_to, addr_from, if_index_to)) != NULL &&
                 picoquic_assign_peer_cnxid_to_tuple(cnx, path_x, tuple) == 0) {
                 picoquic_set_tuple_challenge(tuple, current_time, cnx->quic->use_constant_challenges);
-                if (picoquic_compare_connection_id(&path_x->first_tuple->p_local_cnxid->cnx_id, &ph->dest_cnx_id) != 0 &&
-                    cnx->is_multipath_enabled) {
-                    /* Treat this as a NAT rebinding. */
+                if (cnx->is_multipath_enabled) {
+                    /*
+                     * Successful packet decryption selected this existing
+                     * unique path ID. In multipath, an address change is NAT
+                     * rebinding even when the peer retains the same CID.
+                     */
                     picoquic_tuple_t* old_tuple = path_x->first_tuple;
-                    /* We need to replace the first tuple by this tuple. */
+                    tuple->p_local_cnxid = ph->l_cid;
+                    tuple->is_nat_rebinding = 1;
                     picoquic_set_first_tuple(path_x, tuple);
                     tuple->challenge_verified = 1;
-                    /* set a challenge on the old tuple to recover from spoofed addresses */
+                    /* Challenge the old tuple to retain anti-spoof recovery. */
                     picoquic_set_tuple_challenge(old_tuple, current_time, cnx->quic->use_constant_challenges);
                     old_tuple->challenge_required = 1;
                     old_tuple->challenge_verified = 0;

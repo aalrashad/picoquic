@@ -569,6 +569,7 @@ int multipath_renew_test(void);
 int multipath_rotation_test(void);
 int multipath_nat_test(void);
 int multipath_nat_challenge_test(void);
+int multipath_same_cid_nat_rebind_test(void);
 int multipath_break1_test(void);
 int multipath_socket_error_test(void);
 int multipath_socket0_error_test(void);

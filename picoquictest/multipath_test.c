@@ -471,6 +471,7 @@ typedef enum {
     multipath_test_keep_alive,
     multipath_test_just_one,
     multipath_test_break_both,
+    multipath_test_same_cid_nat_rebind,
 } multipath_test_enum_t;
 
 #ifdef _WINDOWS
@@ -814,6 +815,200 @@ int multipath_test_do_keep_alive(picoquic_test_tls_api_ctx_t* test_ctx, uint64_t
     return ret;
 }
 
+static size_t multipath_tuple_count(picoquic_path_t* path_x)
+{
+    size_t count = 0;
+    picoquic_tuple_t* tuple = path_x->first_tuple;
+
+    while (tuple != NULL) {
+        count++;
+        tuple = tuple->next_tuple;
+    }
+
+    return count;
+}
+
+/*
+ * picoquic_find_incoming_path() is called only after successful 1-RTT
+ * decryption. Drive that post-authentication seam directly so the regression
+ * is deterministic, then let the full simulator prove the rebound secondary
+ * path can still carry traffic.
+ */
+static int multipath_same_cid_rebind(
+    picoquic_test_tls_api_ctx_t* test_ctx,
+    uint64_t current_time,
+    uint64_t* rebound_unique_path_id,
+    uint64_t* received_before_rebind,
+    uint64_t* delivered_before_rebind)
+{
+    int ret = 0;
+    int server_path_id = picoquic_find_path_by_unique_id(test_ctx->cnx_server, 1);
+    int client_path_id = picoquic_find_path_by_unique_id(test_ctx->cnx_client, 1);
+    int incoming_path_id = -1;
+    int server_path_count = test_ctx->cnx_server->nb_paths;
+    picoquic_packet_header ph = { 0 };
+    picoquic_path_t* server_path = NULL;
+    picoquic_tuple_t* old_tuple = NULL;
+    picoquic_tuple_t* new_tuple = NULL;
+    struct sockaddr_storage old_peer_addr;
+    struct sockaddr_in rebound_addr = test_ctx->client_addr_2;
+
+    rebound_addr.sin_port += 23;
+
+    if (server_path_id < 0 || client_path_id < 0) {
+        DBG_PRINTF("Secondary path missing before same-CID rebinding: server=%d, client=%d",
+            server_path_id, client_path_id);
+        return -1;
+    }
+
+    server_path = test_ctx->cnx_server->path[server_path_id];
+    old_tuple = server_path->first_tuple;
+    old_peer_addr = old_tuple->peer_addr;
+    *rebound_unique_path_id = server_path->unique_path_id;
+    *received_before_rebind = server_path->received;
+    *delivered_before_rebind = server_path->delivered;
+
+    if (old_tuple->p_local_cnxid == NULL) {
+        DBG_PRINTF("%s", "Secondary path has no local CID before same-CID rebinding");
+        return -1;
+    }
+
+    ph.ptype = picoquic_packet_1rtt_protected;
+    ph.dest_cnx_id = old_tuple->p_local_cnxid->cnx_id;
+    ph.l_cid = old_tuple->p_local_cnxid;
+
+    ret = picoquic_find_incoming_path(test_ctx->cnx_server, &ph,
+        (struct sockaddr*)&rebound_addr,
+        (struct sockaddr*)&old_tuple->local_addr, old_tuple->if_index,
+        current_time, &incoming_path_id);
+
+    if (ret != 0) {
+        DBG_PRINTF("Same-CID incoming-path lookup failed, ret=%d", ret);
+    }
+    else if (incoming_path_id != server_path_id ||
+        server_path->unique_path_id != *rebound_unique_path_id ||
+        test_ctx->cnx_server->nb_paths != server_path_count) {
+        DBG_PRINTF("Same-CID rebinding changed path identity: index=%d/%d, id=%" PRIu64 "/%" PRIu64 ", paths=%d/%d",
+            incoming_path_id, server_path_id,
+            server_path->unique_path_id, *rebound_unique_path_id,
+            test_ctx->cnx_server->nb_paths, server_path_count);
+        ret = -1;
+    }
+    else if (server_path->first_tuple == old_tuple ||
+        picoquic_compare_addr((struct sockaddr*)&server_path->first_tuple->peer_addr,
+            (struct sockaddr*)&rebound_addr) != 0) {
+        DBG_PRINTF("%s", "Same-CID NAT rebinding did not promote the new peer tuple");
+        ret = -1;
+    }
+    else {
+        new_tuple = server_path->first_tuple;
+        if (new_tuple->p_local_cnxid == NULL ||
+            picoquic_compare_connection_id(&new_tuple->p_local_cnxid->cnx_id,
+                &ph.dest_cnx_id) != 0 ||
+            !new_tuple->challenge_verified ||
+            !new_tuple->is_nat_rebinding ||
+            !old_tuple->challenge_required ||
+            old_tuple->challenge_verified) {
+            DBG_PRINTF("%s", "Same-CID tuple promotion lost CID or anti-spoof challenge state");
+            ret = -1;
+        }
+    }
+
+    /*
+     * A delayed, authenticated packet from the obsolete tuple may still be
+     * accepted, but it must not take ownership back from the promoted tuple.
+     */
+    if (ret == 0) {
+        incoming_path_id = -1;
+        ret = picoquic_find_incoming_path(test_ctx->cnx_server, &ph,
+            (struct sockaddr*)&old_peer_addr,
+            (struct sockaddr*)&new_tuple->local_addr, new_tuple->if_index,
+            current_time + 1, &incoming_path_id);
+        if (ret != 0 || incoming_path_id != server_path_id ||
+            server_path->first_tuple != new_tuple) {
+            DBG_PRINTF("%s", "Obsolete tuple reclaimed same-CID path ownership");
+            ret = -1;
+        }
+    }
+
+    if (ret == 0) {
+        /* Keep the simulator's client endpoint aligned with the NAT mapping. */
+        test_ctx->client_addr_2 = rebound_addr;
+        picoquic_store_addr(
+            &test_ctx->cnx_client->path[client_path_id]->first_tuple->local_addr,
+            (struct sockaddr*)&rebound_addr);
+    }
+
+    return ret;
+}
+
+static int multipath_same_cid_rebind_invalid_inputs(
+    picoquic_test_tls_api_ctx_t* test_ctx,
+    uint64_t rebound_unique_path_id,
+    uint64_t current_time)
+{
+    int ret = 0;
+    int server_path_id = picoquic_find_path_by_unique_id(
+        test_ctx->cnx_server, rebound_unique_path_id);
+    uint8_t packet[256] = { 0 };
+    struct sockaddr_in attacker_addr = test_ctx->client_addr_2;
+    picoquic_path_t* server_path = NULL;
+    picoquic_tuple_t* first_tuple = NULL;
+    size_t tuple_count = 0;
+    size_t cid_length = 0;
+
+    attacker_addr.sin_port += 41;
+
+    if (server_path_id < 0) {
+        DBG_PRINTF("%s", "Rebound path disappeared before invalid-input checks");
+        return -1;
+    }
+
+    server_path = test_ctx->cnx_server->path[server_path_id];
+    first_tuple = server_path->first_tuple;
+    tuple_count = multipath_tuple_count(server_path);
+    if (first_tuple->p_local_cnxid == NULL) {
+        DBG_PRINTF("%s", "Rebound tuple has no local CID for invalid-input checks");
+        return -1;
+    }
+
+    cid_length = first_tuple->p_local_cnxid->cnx_id.id_len;
+    if (cid_length == 0) {
+        DBG_PRINTF("%s", "Rebound tuple unexpectedly uses a zero-length CID");
+        return -1;
+    }
+    packet[0] = 0x40;
+    memcpy(packet + 1, first_tuple->p_local_cnxid->cnx_id.id, cid_length);
+
+    /* Correct CID but invalid AEAD: must be rejected before tuple lookup. */
+    (void)picoquic_incoming_packet(test_ctx->qserver, packet, sizeof(packet),
+        (struct sockaddr*)&attacker_addr,
+        (struct sockaddr*)&first_tuple->local_addr, first_tuple->if_index,
+        test_ctx->recv_ecn_server, current_time);
+
+    if (server_path->first_tuple != first_tuple ||
+        multipath_tuple_count(server_path) != tuple_count) {
+        DBG_PRINTF("%s", "Unauthenticated same-CID input seized rebound tuple ownership");
+        ret = -1;
+    }
+
+    /* Unknown CID is independently unable to select or mutate this path. */
+    if (ret == 0) {
+        packet[1] ^= 0x80;
+        (void)picoquic_incoming_packet(test_ctx->qserver, packet, sizeof(packet),
+            (struct sockaddr*)&attacker_addr,
+            (struct sockaddr*)&first_tuple->local_addr, first_tuple->if_index,
+            test_ctx->recv_ecn_server, current_time + 1);
+        if (server_path->first_tuple != first_tuple ||
+            multipath_tuple_count(server_path) != tuple_count) {
+            DBG_PRINTF("%s", "Wrong-CID input seized rebound tuple ownership");
+            ret = -1;
+        }
+    }
+
+    return ret;
+}
+
 int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t test_id)
 {
     uint64_t simulated_time = 0;
@@ -823,6 +1018,9 @@ int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t t
     picoquic_connection_id_t initial_cid = { {0x1b, 0x11, 0xc0, 4, 5, 6, 7, 8}, 8 };
     picoquic_tp_t server_parameters;
     uint64_t original_r_cid_sequence = 0;
+    uint64_t rebound_unique_path_id = UINT64_MAX;
+    uint64_t received_before_rebind = 0;
+    uint64_t delivered_before_rebind = 0;
     size_t send_buffer_size = 0;
     int ret;
 
@@ -973,6 +1171,14 @@ int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t t
                 DBG_PRINTF("Cannot set stream affinity, ret = %d", ret);
             }
         }
+        else if (test_id == multipath_test_same_cid_nat_rebind) {
+            ret = picoquic_set_stream_path_affinity(
+                test_ctx->cnx_server, 4,
+                test_ctx->cnx_server->path[1]->unique_path_id);
+            if (ret != 0) {
+                DBG_PRINTF("Cannot bind stream 4 to secondary path, ret = %d", ret);
+            }
+        }
         else if (test_id == multipath_test_backup ||
             test_id == multipath_test_standup) {
             ret = picoquic_set_path_status(test_ctx->cnx_client, 1, picoquic_path_status_backup);
@@ -983,7 +1189,8 @@ int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t t
         test_id == multipath_test_renew || test_id == multipath_test_nat || test_id == multipath_test_nat_challenge ||
         test_id == multipath_test_break1 || test_id == multipath_test_break2 || test_id == multipath_test_break3 ||
         test_id == multipath_test_back0 || test_id == multipath_test_back1 || test_id == multipath_test_standup ||
-        test_id == multipath_test_abandon || test_id == multipath_test_tunnel || test_id == multipath_test_break_both)) {
+        test_id == multipath_test_abandon || test_id == multipath_test_tunnel || test_id == multipath_test_break_both ||
+        test_id == multipath_test_same_cid_nat_rebind)) {
         /* If testing a final link drop before completion, perform a 
          * partial sending loop and then kill the initial link.
          * For the tunnel scenario, do the same but kill both links.
@@ -1010,6 +1217,11 @@ int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t t
                 if (test_id == multipath_test_nat_challenge) {
                     test_ctx->cnx_client->path[0]->first_tuple->challenge_required = 1;
                 }
+            }
+            else if (test_id == multipath_test_same_cid_nat_rebind) {
+                ret = multipath_same_cid_rebind(test_ctx, simulated_time,
+                    &rebound_unique_path_id, &received_before_rebind,
+                    &delivered_before_rebind);
             }
             else if (test_id == multipath_test_abandon) {
                 /* Client abandons the path, causes it to be demoted. Server should follow suit. */
@@ -1183,6 +1395,43 @@ int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t t
                 (struct sockaddr*)&test_ctx->client_addr_natted) != 0) {
             DBG_PRINTF("%s", "NAT traversal looks wrong.\n");
             ret = -1;
+        }
+    }
+
+    if (ret == 0 && test_id == multipath_test_same_cid_nat_rebind) {
+        int rebound_path_id = picoquic_find_path_by_unique_id(
+            test_ctx->cnx_server, rebound_unique_path_id);
+
+        if (rebound_path_id < 0 ||
+            test_ctx->cnx_server->nb_paths != 2 ||
+            test_ctx->cnx_client->nb_paths != 2) {
+            DBG_PRINTF("Same-CID rebound path did not remain alive: server path=%d, server/client paths=%d/%d",
+                rebound_path_id, test_ctx->cnx_server->nb_paths,
+                test_ctx->cnx_client->nb_paths);
+            ret = -1;
+        }
+        else if (test_ctx->cnx_server->path[rebound_path_id]->received <=
+            received_before_rebind) {
+            DBG_PRINTF("No traffic received after same-CID rebinding: before=%" PRIu64 ", after=%" PRIu64,
+                received_before_rebind,
+                test_ctx->cnx_server->path[rebound_path_id]->received);
+            ret = -1;
+        }
+        else if (test_ctx->cnx_server->path[rebound_path_id]->delivered <=
+            delivered_before_rebind) {
+            DBG_PRINTF("No return traffic delivered after same-CID rebinding: before=%" PRIu64 ", after=%" PRIu64,
+                delivered_before_rebind,
+                test_ctx->cnx_server->path[rebound_path_id]->delivered);
+            ret = -1;
+        }
+        else if (test_ctx->cnx_server->path[rebound_path_id]->path_is_demoted ||
+            test_ctx->cnx_server->path[rebound_path_id]->path_abandon_sent) {
+            DBG_PRINTF("%s", "Same-CID rebound path was demoted or abandoned");
+            ret = -1;
+        }
+        else {
+            ret = multipath_same_cid_rebind_invalid_inputs(test_ctx,
+                rebound_unique_path_id, simulated_time);
         }
     }
 
@@ -1383,6 +1632,19 @@ int multipath_nat_challenge_test(void)
     uint64_t max_completion_microsec = 3000000;
 
     return  multipath_test_one(max_completion_microsec, multipath_test_nat_challenge);
+}
+
+/*
+ * Rebind only the established secondary path's UDP source port while keeping
+ * its multipath CID and unique path ID. The base implementation must fail the
+ * explicit first_tuple promotion assertion in this regression.
+ */
+int multipath_same_cid_nat_rebind_test(void)
+{
+    uint64_t max_completion_microsec = 3000000;
+
+    return multipath_test_one(max_completion_microsec,
+        multipath_test_same_cid_nat_rebind);
 }
 
 
