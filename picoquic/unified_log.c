@@ -146,6 +146,9 @@ void picoquic_log_pdu(picoquic_cnx_t* cnx, int receiving, uint64_t current_time,
     uint64_t unique_path_id, unsigned char ecn)
 {
     PICOQUIC_THREAD_CHECK(cnx->quic);
+    if (!picoquic_cnx_is_still_logging(cnx)) {
+        return;
+    }
     for (int i = 0; i < PICOQUIC_MAX_LOG_FUNCTIONS; i++) {
         if (cnx->log_ctx[i] != NULL) {
             cnx->quic->log_fns[i]->log_pdu(cnx, cnx->log_ctx[i], receiving, current_time, addr_peer, addr_local, packet_length,
@@ -212,17 +215,30 @@ void picoquic_log_outgoing_packet(picoquic_cnx_t* cnx, picoquic_path_t* path_x,
     uint8_t* bytes, uint64_t sequence_number, size_t pn_length, size_t length,
     uint8_t* send_buffer, size_t send_length, uint64_t current_time)
 {
+    int logged = 0;
     PICOQUIC_THREAD_CHECK(cnx->quic);
     for (int i = 0; i < PICOQUIC_MAX_LOG_FUNCTIONS; i++) {
         if (picoquic_cnx_is_still_logging(cnx)) {
             if (cnx->log_ctx[i] != NULL) {
                 cnx->quic->log_fns[i]->log_outgoing_packet(cnx, cnx->log_ctx[i], path_x, bytes, sequence_number, pn_length, length,
                     send_buffer, send_length, current_time);
+                logged = 1;
             }
             else if (cnx->quic->log_fns[i] == NULL) {
                 break;
             }
         }
+    }
+    /*
+     * The unified logging conversion removed the old send-site increment
+     * while picoquic_cnx_is_still_logging() continued to depend on it.
+     * Without this increment the documented default ("first 100 packets")
+     * silently became an unbounded all-packet trace. Count at packet format
+     * time, not at UDP-send time: picoquic may format multiple queued packets
+     * before one PDU callback. Long-log mode still bypasses the bound.
+     */
+    if (logged) {
+        cnx->nb_packets_logged++;
     }
 }
 
