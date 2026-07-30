@@ -3748,7 +3748,15 @@ int picoquic_prepare_packet_ex(picoquic_cnx_t* cnx,
                 *send_msg_size = coalesced_packet_size;
             }
             else if (coalesced_packet_size != *send_msg_size) {
-                break;
+                if (coalesced_packet_size > 0 && *send_length == coalesced_packet_size) {
+                    /* The first UDP datagram may validly be shorter than the
+                     * path MTU. Use its exact length as the GSO segment size;
+                     * later packets are constrained to this same size above. */
+                    *send_msg_size = coalesced_packet_size;
+                }
+                else {
+                    break;
+                }
             }
             else if (*send_length + *send_msg_size > send_buffer_max) {
                 break;
