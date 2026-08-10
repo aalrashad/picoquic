@@ -735,8 +735,17 @@ int picoquic_find_incoming_path(picoquic_cnx_t* cnx,
         else {
             /* If the addresses do match, but the CID do not, we have a case of CID migration.
              */
+            if (cnx->is_multipath_enabled && tuple != path_x->first_tuple &&
+                path_x->first_tuple->p_local_cnxid != NULL &&
+                picoquic_compare_connection_id(&path_x->first_tuple->p_local_cnxid->cnx_id,
+                    &ph->dest_cnx_id) != 0) {
+                /* Use the authenticated arrival tuple for frame CID validation. */
+                picoquic_set_first_tuple(path_x, tuple);
+            }
             if (tuple == path_x->first_tuple &&
-                picoquic_compare_connection_id(&path_x->first_tuple->p_local_cnxid->cnx_id, &ph->dest_cnx_id) != 0) {
+                (tuple->p_local_cnxid == NULL ||
+                picoquic_compare_connection_id(&tuple->p_local_cnxid->cnx_id,
+                    &ph->dest_cnx_id) != 0)) {
                 path_x->first_tuple->p_local_cnxid = picoquic_find_local_cnxid(cnx, path_x->unique_path_id, &ph->dest_cnx_id);
                 if (cnx->client_mode == 0) {
                     (void)picoquic_renew_connection_id(cnx, path_id);

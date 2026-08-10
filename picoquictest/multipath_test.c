@@ -1009,6 +1009,42 @@ static int multipath_same_cid_rebind_invalid_inputs(
     return ret;
 }
 
+static int multipath_arrival_tuple_cid_association(picoquic_test_tls_api_ctx_t* test_ctx,
+    uint64_t unique_path_id, uint64_t current_time)
+{
+    int incoming_path_id = -1;
+    int server_path_id = picoquic_find_path_by_unique_id(test_ctx->cnx_server, unique_path_id);
+    uint8_t frame[4] = { (uint8_t)(0x40 | (picoquic_frame_type_path_retire_connection_id >> 8)),
+        (uint8_t)picoquic_frame_type_path_retire_connection_id, 0, 0 };
+    picoquic_packet_header ph = { 0 };
+    picoquic_path_t* path; picoquic_tuple_t* arrival_tuple;
+    picoquic_local_cnxid_t* previous_cid; picoquic_local_cnxid_t* packet_cid;
+
+    if (server_path_id < 0) return -1;
+    path = test_ctx->cnx_server->path[server_path_id];
+    arrival_tuple = path->first_tuple->next_tuple;
+    previous_cid = path->first_tuple->p_local_cnxid;
+    if (arrival_tuple == NULL || previous_cid == NULL) return -1;
+    packet_cid = picoquic_create_local_cnxid(test_ctx->cnx_server, path->unique_path_id, NULL, current_time);
+    if (packet_cid == NULL || path->unique_path_id >= 64 ||
+        previous_cid->sequence >= 64 || packet_cid->sequence >= 64) return -1;
+    ph.ptype = picoquic_packet_1rtt_protected; ph.dest_cnx_id = packet_cid->cnx_id; ph.l_cid = packet_cid;
+    if (picoquic_find_incoming_path(test_ctx->cnx_server, &ph,
+        (struct sockaddr*)&arrival_tuple->peer_addr,
+        (struct sockaddr*)&arrival_tuple->local_addr, arrival_tuple->if_index,
+        current_time, &incoming_path_id) != 0 || incoming_path_id != server_path_id ||
+        path->first_tuple != arrival_tuple || arrival_tuple->p_local_cnxid != packet_cid) return -1;
+    frame[2] = (uint8_t)path->unique_path_id; frame[3] = (uint8_t)previous_cid->sequence;
+    if (picoquic_decode_retire_connection_id_frame(test_ctx->cnx_server,
+        frame, frame + sizeof(frame), path, 1) != frame + sizeof(frame) ||
+        path->first_tuple->p_local_cnxid != packet_cid) return -1;
+    frame[3] = (uint8_t)packet_cid->sequence;
+    test_ctx->cnx_server->cnx_state = picoquic_state_ready; /* Record the exact error after scenario close. */
+    return (picoquic_decode_retire_connection_id_frame(test_ctx->cnx_server,
+        frame, frame + sizeof(frame), path, 1) == NULL &&
+        test_ctx->cnx_server->local_error == PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION) ? 0 : -1;
+}
+
 int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t test_id)
 {
     uint64_t simulated_time = 0;
@@ -1432,6 +1468,8 @@ int multipath_test_one(uint64_t max_completion_microsec, multipath_test_enum_t t
         else {
             ret = multipath_same_cid_rebind_invalid_inputs(test_ctx,
                 rebound_unique_path_id, simulated_time);
+            if (ret == 0) ret = multipath_arrival_tuple_cid_association(
+                test_ctx, rebound_unique_path_id, simulated_time + 2);
         }
     }
 
