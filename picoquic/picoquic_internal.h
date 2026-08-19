@@ -1198,6 +1198,61 @@ typedef struct st_picoquic_output_stream_t {
     picoquic_stream_head_t* last_output_stream;
 } picoquic_output_stream_t;
 
+/* T128 permanent, terminal-only native close provenance. This private record
+ * retains source facts that already exist while a received packet is decoded,
+ * before the ordinary callback_close API loses packet/path/CID context. It is
+ * evidence only: no transport decision reads it. */
+#define PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V1 1
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_NATIVE_PATH (1ull << 0)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_LOCAL_ADDRESS (1ull << 1)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_PEER_ADDRESS (1ull << 2)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_LOCAL_CID (1ull << 3)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_REMOTE_CID (1ull << 4)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR (1ull << 5)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_QUIC_ERROR (1ull << 6)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_TRANSPORT_ERROR (1ull << 7)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_FRAME (1ull << 8)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_PACKET (1ull << 9)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_FUNCTION (1ull << 10)
+#define PICOQUIC_NATIVE_CLOSE_AVAILABLE_CALLSITE (1ull << 11)
+
+#define PICOQUIC_NATIVE_CLOSE_INITIATOR_UNKNOWN 0
+#define PICOQUIC_NATIVE_CLOSE_INITIATOR_LOCAL 1
+#define PICOQUIC_NATIVE_CLOSE_INITIATOR_PEER 2
+
+#define PICOQUIC_NATIVE_CLOSE_FUNCTION_UNKNOWN 0
+#define PICOQUIC_NATIVE_CLOSE_FUNCTION_CONNECTION_ERROR_EX 1
+#define PICOQUIC_NATIVE_CLOSE_FUNCTION_DECODE_CONNECTION_CLOSE_FRAME 2
+#define PICOQUIC_NATIVE_CLOSE_FUNCTION_CONNECTION_DISCONNECT 3
+#define PICOQUIC_NATIVE_CLOSE_FUNCTION_DECODE_APPLICATION_CLOSE_FRAME 4
+
+#define PICOQUIC_NATIVE_CLOSE_CALLSITE_UNKNOWN 0
+#define PICOQUIC_NATIVE_CLOSE_CALLSITE_RETIRE_CID_MP_DISABLED 1
+#define PICOQUIC_NATIVE_CLOSE_CALLSITE_RETIRE_CID_FRAME_FORMAT 2
+#define PICOQUIC_NATIVE_CLOSE_CALLSITE_RETIRE_CID_ACTIVE_ARRIVAL 3
+#define PICOQUIC_NATIVE_CLOSE_CALLSITE_DECODE_CONNECTION_CLOSE_FRAME 4
+#define PICOQUIC_NATIVE_CLOSE_CALLSITE_DECODE_APPLICATION_CLOSE_FRAME 5
+
+typedef struct st_picoquic_native_close_provenance_v1_t {
+    uint32_t schema_version;
+    uint32_t struct_size;
+    uint64_t available_fields;
+    uint64_t native_path_identity;
+    uint64_t offending_packet_number;
+    uint64_t close_initiator;
+    uint64_t quic_error_code;
+    uint64_t transport_error_code;
+    uint64_t local_error_code;
+    uint64_t remote_error_code;
+    uint64_t offending_frame_type;
+    uint64_t native_close_function;
+    uint64_t native_close_callsite;
+    struct sockaddr_storage local_address;
+    struct sockaddr_storage peer_address;
+    picoquic_connection_id_t local_cid;
+    picoquic_connection_id_t remote_cid;
+} picoquic_native_close_provenance_v1_t;
+
 /*
 * Per connection context.
 */
@@ -1336,6 +1391,8 @@ typedef struct st_picoquic_cnx_t {
     uint64_t remote_error;
     uint64_t offending_frame_type;
     char * remote_error_reason;
+    picoquic_native_close_provenance_v1_t native_close_provenance;
+    uint8_t native_close_provenance_committed;
     uint16_t retry_token_length;
     uint8_t * retry_token;
 
@@ -2117,6 +2174,8 @@ int picoquic_queue_path_abandon_frame(picoquic_cnx_t* cnx,
 int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const uint8_t* bytes, size_t bytes_max,
     picoquic_stream_data_node_t* received_data,
     int epoch, struct sockaddr* addr_from, struct sockaddr* addr_to, uint64_t pn64, int path_is_not_allocated, uint64_t current_time);
+int picoquic_get_native_close_provenance_v1(picoquic_cnx_t* cnx,
+    picoquic_native_close_provenance_v1_t* provenance, size_t provenance_size);
 const uint8_t* picoquic_parse_observed_address_frame(const uint8_t* bytes, const uint8_t* bytes_max,
     uint64_t ftype, uint64_t* sequence, const uint8_t** addr, uint16_t* port);
 uint8_t* picoquic_format_observed_address_frame(

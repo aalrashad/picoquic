@@ -4298,9 +4298,10 @@ uint8_t * picoquic_format_connection_close_frame(picoquic_cnx_t* cnx,
 const uint8_t* picoquic_decode_connection_close_frame(picoquic_cnx_t* cnx, const uint8_t* bytes, const uint8_t* bytes_max)
 {
     uint64_t reason_length = 0;
+    uint64_t remote_offending_frame_type = 0;
 
     if ((bytes = picoquic_frames_varint_decode(bytes + 1, bytes_max, &cnx->remote_error)) != NULL &&
-        (bytes = picoquic_frames_varint_skip(bytes, bytes_max)) != NULL &&
+        (bytes = picoquic_frames_varint_decode(bytes, bytes_max, &remote_offending_frame_type)) != NULL &&
         (bytes = picoquic_frames_varint_decode(bytes, bytes_max, &reason_length)) != NULL){
         const uint8_t* first_byte = bytes;
         if (reason_length != 0 &&
@@ -4315,6 +4316,28 @@ const uint8_t* picoquic_decode_connection_close_frame(picoquic_cnx_t* cnx, const
             picoquic_frame_type_connection_close);
     }
     else {
+        picoquic_native_close_provenance_v1_t* provenance = &cnx->native_close_provenance;
+        provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V1;
+        provenance->struct_size = (uint32_t)sizeof(*provenance);
+        provenance->close_initiator = PICOQUIC_NATIVE_CLOSE_INITIATOR_PEER;
+        provenance->quic_error_code = cnx->remote_error;
+        provenance->transport_error_code = cnx->remote_error;
+        provenance->local_error_code = cnx->local_error;
+        provenance->remote_error_code = cnx->remote_error;
+        provenance->offending_frame_type = remote_offending_frame_type;
+        provenance->native_close_function =
+            PICOQUIC_NATIVE_CLOSE_FUNCTION_DECODE_CONNECTION_CLOSE_FRAME;
+        provenance->native_close_callsite =
+            PICOQUIC_NATIVE_CLOSE_CALLSITE_DECODE_CONNECTION_CLOSE_FRAME;
+        provenance->available_fields |=
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_QUIC_ERROR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_TRANSPORT_ERROR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_FRAME |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_FUNCTION |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_CALLSITE;
+        cnx->native_close_provenance_committed = 1;
+
         picoquic_state_enum old_state = cnx->cnx_state;
         cnx->cnx_state = (cnx->cnx_state < picoquic_state_client_ready_start || cnx->crypto_context[picoquic_epoch_1rtt].aead_decrypt == NULL) ? picoquic_state_disconnected : picoquic_state_closing_received;
 
@@ -4324,6 +4347,65 @@ const uint8_t* picoquic_decode_connection_close_frame(picoquic_cnx_t* cnx, const
     }
 
     return bytes;
+}
+
+int picoquic_get_native_close_provenance_v1(picoquic_cnx_t* cnx,
+    picoquic_native_close_provenance_v1_t* provenance, size_t provenance_size)
+{
+    uint64_t local_error;
+    uint64_t remote_error;
+
+    if (cnx == NULL || provenance == NULL ||
+        provenance_size != sizeof(picoquic_native_close_provenance_v1_t)) {
+        return -1;
+    }
+
+    if (cnx->native_close_provenance_committed) {
+        memcpy(provenance, &cnx->native_close_provenance, sizeof(*provenance));
+    }
+    else {
+        memset(provenance, 0, sizeof(*provenance));
+    }
+
+    provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V1;
+    provenance->struct_size = (uint32_t)sizeof(*provenance);
+    provenance->local_error_code = cnx->local_error;
+    provenance->remote_error_code = cnx->remote_error;
+    local_error = cnx->local_error;
+    remote_error = cnx->remote_error;
+
+    if ((provenance->available_fields & PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR) == 0) {
+        if (local_error != 0 && remote_error == 0) {
+            provenance->close_initiator = PICOQUIC_NATIVE_CLOSE_INITIATOR_LOCAL;
+            provenance->available_fields |= PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR;
+            if (local_error < PICOQUIC_ERROR_CLASS) {
+                provenance->quic_error_code = local_error;
+                provenance->transport_error_code = local_error;
+                provenance->available_fields |=
+                    PICOQUIC_NATIVE_CLOSE_AVAILABLE_QUIC_ERROR |
+                    PICOQUIC_NATIVE_CLOSE_AVAILABLE_TRANSPORT_ERROR;
+            }
+        }
+        else if (remote_error != 0 && local_error == 0) {
+            provenance->close_initiator = PICOQUIC_NATIVE_CLOSE_INITIATOR_PEER;
+            provenance->available_fields |= PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR;
+            if (remote_error < PICOQUIC_ERROR_CLASS) {
+                provenance->quic_error_code = remote_error;
+                provenance->transport_error_code = remote_error;
+                provenance->available_fields |=
+                    PICOQUIC_NATIVE_CLOSE_AVAILABLE_QUIC_ERROR |
+                    PICOQUIC_NATIVE_CLOSE_AVAILABLE_TRANSPORT_ERROR;
+            }
+        }
+    }
+
+    if ((provenance->available_fields & PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_FRAME) == 0 &&
+        local_error != 0 && remote_error == 0 && cnx->offending_frame_type != 0) {
+        provenance->offending_frame_type = cnx->offending_frame_type;
+        provenance->available_fields |= PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_FRAME;
+    }
+
+    return 0;
 }
 
 /*
@@ -4366,6 +4448,24 @@ const uint8_t* picoquic_decode_application_close_frame(picoquic_cnx_t* cnx, cons
             picoquic_frame_type_application_close);
     }
     else {
+        picoquic_native_close_provenance_v1_t* provenance = &cnx->native_close_provenance;
+        provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V1;
+        provenance->struct_size = (uint32_t)sizeof(*provenance);
+        provenance->close_initiator = PICOQUIC_NATIVE_CLOSE_INITIATOR_PEER;
+        provenance->quic_error_code = cnx->remote_application_error;
+        provenance->local_error_code = cnx->local_error;
+        provenance->remote_error_code = cnx->remote_error;
+        provenance->native_close_function =
+            PICOQUIC_NATIVE_CLOSE_FUNCTION_DECODE_APPLICATION_CLOSE_FRAME;
+        provenance->native_close_callsite =
+            PICOQUIC_NATIVE_CLOSE_CALLSITE_DECODE_APPLICATION_CLOSE_FRAME;
+        provenance->available_fields |=
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_QUIC_ERROR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_FUNCTION |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_CALLSITE;
+        cnx->native_close_provenance_committed = 1;
+
         cnx->cnx_state = (cnx->cnx_state < picoquic_state_client_ready_start) ? picoquic_state_disconnected : picoquic_state_closing_received;
         if (cnx->callback_fn) {
             (void)(cnx->callback_fn)(cnx, 0, NULL, 0, picoquic_callback_application_close, cnx->callback_ctx, NULL);
@@ -6615,8 +6715,54 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
     int is_path_probing_packet = 1; /* Will be set to zero if non probing frame received */
     picoquic_packet_context_enum pc = picoquic_context_from_epoch(epoch);
     picoquic_packet_data_t packet_data;
+    uint64_t local_error_before_decode = cnx->local_error;
 
     memset(&packet_data, 0, sizeof(packet_data));
+
+    /* Retain the exact received-packet context while it is still available.
+     * The record is committed only if this decode produces a terminal source;
+     * otherwise the next packet may overwrite it and no callback can observe
+     * it as close provenance. */
+    if (!cnx->native_close_provenance_committed) {
+        picoquic_native_close_provenance_v1_t* provenance =
+            &cnx->native_close_provenance;
+        memset(provenance, 0, sizeof(*provenance));
+        provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V1;
+        provenance->struct_size = (uint32_t)sizeof(*provenance);
+        provenance->offending_packet_number = pn64;
+        provenance->available_fields |=
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_PACKET;
+
+        if (!path_is_not_allocated && path_x != NULL) {
+            provenance->native_path_identity = path_x->unique_path_id;
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_AVAILABLE_NATIVE_PATH;
+            if (path_x->first_tuple != NULL) {
+                if (path_x->first_tuple->p_local_cnxid != NULL) {
+                    provenance->local_cid =
+                        path_x->first_tuple->p_local_cnxid->cnx_id;
+                    provenance->available_fields |=
+                        PICOQUIC_NATIVE_CLOSE_AVAILABLE_LOCAL_CID;
+                }
+                if (path_x->first_tuple->p_remote_cnxid != NULL) {
+                    provenance->remote_cid =
+                        path_x->first_tuple->p_remote_cnxid->cnx_id;
+                    provenance->available_fields |=
+                        PICOQUIC_NATIVE_CLOSE_AVAILABLE_REMOTE_CID;
+                }
+            }
+        }
+        if (addr_to != NULL && picoquic_addr_length(addr_to) > 0) {
+            picoquic_store_addr(&provenance->local_address, addr_to);
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_AVAILABLE_LOCAL_ADDRESS;
+        }
+        if (addr_from != NULL && picoquic_addr_length(addr_from) > 0) {
+            picoquic_store_addr(&provenance->peer_address, addr_from);
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_AVAILABLE_PEER_ADDRESS;
+        }
+    }
 
     while (bytes != NULL && bytes < bytes_max) {
         uint8_t first_byte = bytes[0];
@@ -6874,6 +7020,42 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
             }
         }
         is_path_probing_packet &= is_path_probing_frame;
+    }
+
+    if (local_error_before_decode == 0 && cnx->local_error != 0 &&
+        !cnx->native_close_provenance_committed) {
+        picoquic_native_close_provenance_v1_t* provenance =
+            &cnx->native_close_provenance;
+        provenance->close_initiator = PICOQUIC_NATIVE_CLOSE_INITIATOR_LOCAL;
+        provenance->quic_error_code = cnx->local_error;
+        provenance->transport_error_code = cnx->local_error;
+        provenance->local_error_code = cnx->local_error;
+        provenance->remote_error_code = cnx->remote_error;
+        provenance->offending_frame_type = cnx->offending_frame_type;
+        provenance->available_fields |=
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_INITIATOR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_QUIC_ERROR |
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_TRANSPORT_ERROR;
+        if (cnx->offending_frame_type != 0) {
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_FRAME;
+        }
+        if ((provenance->available_fields &
+            PICOQUIC_NATIVE_CLOSE_AVAILABLE_FUNCTION) == 0) {
+            provenance->native_close_function =
+                PICOQUIC_NATIVE_CLOSE_FUNCTION_CONNECTION_ERROR_EX;
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_AVAILABLE_FUNCTION;
+        }
+        if (cnx->local_error_reason != NULL &&
+            strcmp(cnx->local_error_reason,
+                "Cannot delete path through which packet arrives") == 0) {
+            provenance->native_close_callsite =
+                PICOQUIC_NATIVE_CLOSE_CALLSITE_RETIRE_CID_ACTIVE_ARRIVAL;
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_AVAILABLE_CALLSITE;
+        }
+        cnx->native_close_provenance_committed = 1;
     }
 
     if (bytes != NULL) {
