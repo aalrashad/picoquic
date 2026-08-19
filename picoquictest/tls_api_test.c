@@ -7847,6 +7847,7 @@ static int t129_retire_cnxid_arrival_dcid_regression(void)
     }
     if (ret == 0) {
         printf("T129_S1_FALSE_0XA_REPAIRED=PASS\n");
+        printf("T129_S11_LAWFUL_NON_ARRIVAL_CID_RETIREMENT_NOT_FATAL=PASS\n");
         printf("T129_S3_VALID_0XA_ENFORCEMENT=PASS\n");
         printf("T129_UNMEASURABLE_ARRIVAL_DCID_FAILS_CLOSED=PASS\n");
         printf("T129_STALE_LOCAL_CID_CANNOT_ATTACH=PASS\n");
