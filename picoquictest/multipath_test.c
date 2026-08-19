@@ -1036,12 +1036,12 @@ static int multipath_arrival_tuple_cid_association(picoquic_test_tls_api_ctx_t* 
         path->first_tuple != arrival_tuple || arrival_tuple->p_local_cnxid != packet_cid) return -1;
     frame[2] = (uint8_t)path->unique_path_id; frame[3] = (uint8_t)previous_cid->sequence;
     if (picoquic_decode_retire_connection_id_frame(test_ctx->cnx_server,
-        frame, frame + sizeof(frame), path, 1) != frame + sizeof(frame) ||
+        frame, frame + sizeof(frame), path, 1, &packet_cid->sequence) != frame + sizeof(frame) ||
         path->first_tuple->p_local_cnxid != packet_cid) return -1;
     frame[3] = (uint8_t)packet_cid->sequence;
     test_ctx->cnx_server->cnx_state = picoquic_state_ready; /* Record the exact error after scenario close. */
     return (picoquic_decode_retire_connection_id_frame(test_ctx->cnx_server,
-        frame, frame + sizeof(frame), path, 1) == NULL &&
+        frame, frame + sizeof(frame), path, 1, &packet_cid->sequence) == NULL &&
         test_ctx->cnx_server->local_error == PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION) ? 0 : -1;
 }
 

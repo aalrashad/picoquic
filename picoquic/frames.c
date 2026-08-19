@@ -895,10 +895,11 @@ const uint8_t* picoquic_parse_retire_connection_id_frame(const uint8_t* bytes, c
     return bytes;
 }
 
-int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
+static int picoquic_get_arrival_packet_destination_cid(picoquic_cnx_t* cnx,
     const uint8_t* packet_bytes, size_t packet_capacity,
     const uint8_t* frame_bytes, size_t frame_size,
-    picoquic_native_close_provenance_v2_t* provenance)
+    picoquic_connection_id_t* destination_cid,
+    uint64_t* destination_cid_sequence, int* destination_cid_sequence_is_exact)
 {
     uintptr_t packet_start;
     uintptr_t frame_start;
@@ -907,9 +908,14 @@ int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
     picoquic_local_cnxid_t* exact_local_cid = NULL;
 
     if (cnx == NULL || cnx->quic == NULL || packet_bytes == NULL ||
-        frame_bytes == NULL || provenance == NULL) {
+        frame_bytes == NULL || destination_cid == NULL ||
+        destination_cid_sequence == NULL || destination_cid_sequence_is_exact == NULL) {
         return -1;
     }
+
+    memset(destination_cid, 0, sizeof(*destination_cid));
+    *destination_cid_sequence = 0;
+    *destination_cid_sequence_is_exact = 0;
 
     packet_start = (uintptr_t)packet_bytes;
     frame_start = (uintptr_t)frame_bytes;
@@ -925,26 +931,46 @@ int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
         return -1;
     }
 
-    memset(&provenance->arrival_packet_destination_cid, 0,
-        sizeof(provenance->arrival_packet_destination_cid));
-    provenance->arrival_packet_destination_cid.id_len = cid_length;
+    destination_cid->id_len = cid_length;
     if (cid_length > 0) {
-        memcpy(provenance->arrival_packet_destination_cid.id,
-            packet_bytes + 1, cid_length);
+        memcpy(destination_cid->id, packet_bytes + 1, cid_length);
     }
+
+    if (cid_length > 0 &&
+        picoquic_cnx_by_id(cnx->quic, *destination_cid, &exact_local_cid) == cnx &&
+        exact_local_cid != NULL &&
+        picoquic_compare_connection_id(&exact_local_cid->cnx_id, destination_cid) == 0) {
+        *destination_cid_sequence = exact_local_cid->sequence;
+        *destination_cid_sequence_is_exact = 1;
+    }
+
+    return 0;
+}
+
+int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
+    const uint8_t* packet_bytes, size_t packet_capacity,
+    const uint8_t* frame_bytes, size_t frame_size,
+    picoquic_native_close_provenance_v2_t* provenance)
+{
+    uint64_t destination_cid_sequence = 0;
+    int destination_cid_sequence_is_exact = 0;
+
+    if (provenance == NULL ||
+        picoquic_get_arrival_packet_destination_cid(cnx,
+            packet_bytes, packet_capacity, frame_bytes, frame_size,
+            &provenance->arrival_packet_destination_cid,
+            &destination_cid_sequence, &destination_cid_sequence_is_exact) != 0) {
+        return -1;
+    }
+
     provenance->arrival_packet_destination_cid_sequence_state =
         PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_UNRESOLVED;
     provenance->available_fields |=
         PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID |
         PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID_SEQUENCE_STATE;
 
-    if (cid_length > 0 &&
-        picoquic_cnx_by_id(cnx->quic,
-            provenance->arrival_packet_destination_cid, &exact_local_cid) == cnx &&
-        exact_local_cid != NULL &&
-        picoquic_compare_connection_id(&exact_local_cid->cnx_id,
-            &provenance->arrival_packet_destination_cid) == 0) {
-        provenance->arrival_packet_destination_cid_sequence = exact_local_cid->sequence;
+    if (destination_cid_sequence_is_exact) {
+        provenance->arrival_packet_destination_cid_sequence = destination_cid_sequence;
         provenance->arrival_packet_destination_cid_sequence_state =
             PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_EXACT;
         provenance->available_fields |=
@@ -955,11 +981,29 @@ int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
 }
 
 const uint8_t* picoquic_decode_retire_connection_id_frame(picoquic_cnx_t* cnx, const uint8_t* bytes, const uint8_t* bytes_max,
-    picoquic_path_t* path_x, int is_mp)
+    picoquic_path_t* path_x, int is_mp, const uint64_t* arrival_packet_destination_cid_sequence)
 {
     /* store the connection ID in order to support migration. */
     uint64_t sequence;
     uint64_t unique_path_id;
+    uint64_t protected_sequence = 0;
+    int protected_sequence_is_available = 0;
+    picoquic_local_cnxid_t* decoder_associated_local_cid = NULL;
+
+    if (path_x != NULL && path_x->first_tuple != NULL) {
+        decoder_associated_local_cid = path_x->first_tuple->p_local_cnxid;
+    }
+
+    if (arrival_packet_destination_cid_sequence != NULL) {
+        protected_sequence = *arrival_packet_destination_cid_sequence;
+        protected_sequence_is_available = 1;
+    }
+    else if (decoder_associated_local_cid != NULL) {
+        /* Fail closed: preserve the historical tuple check whenever the
+         * arrival packet's destination CID cannot be resolved exactly. */
+        protected_sequence = decoder_associated_local_cid->sequence;
+        protected_sequence_is_available = 1;
+    }
 
     if (is_mp && !cnx->is_multipath_enabled) {
         picoquic_connection_error_ex(cnx, PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION,
@@ -971,9 +1015,9 @@ const uint8_t* picoquic_decode_retire_connection_id_frame(picoquic_cnx_t* cnx, c
         picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_FRAME_FORMAT_ERROR,
             (is_mp)?picoquic_frame_type_path_retire_connection_id:picoquic_frame_type_retire_connection_id);
     }
-    else if (path_x->first_tuple->p_local_cnxid != NULL &&
-        (!is_mp || path_x->unique_path_id == unique_path_id) &&
-        sequence == path_x->first_tuple->p_local_cnxid->sequence) {
+    else if (protected_sequence_is_available &&
+        (!is_mp || (path_x != NULL && path_x->unique_path_id == unique_path_id)) &&
+        sequence == protected_sequence) {
         /* Cannot delete the path through which it arrives */
         if (!cnx->native_close_provenance_committed) {
             picoquic_native_close_provenance_v2_t* provenance =
@@ -985,17 +1029,20 @@ const uint8_t* picoquic_decode_retire_connection_id_frame(picoquic_cnx_t* cnx, c
                 provenance->struct_size = (uint32_t)sizeof(*provenance);
             }
             provenance->retire_connection_id_sequence = sequence;
-            provenance->decoder_associated_local_cid =
-                path_x->first_tuple->p_local_cnxid->cnx_id;
-            provenance->decoder_associated_local_cid_sequence =
-                path_x->first_tuple->p_local_cnxid->sequence;
+            if (decoder_associated_local_cid != NULL) {
+                provenance->decoder_associated_local_cid =
+                    decoder_associated_local_cid->cnx_id;
+                provenance->decoder_associated_local_cid_sequence =
+                    decoder_associated_local_cid->sequence;
+                provenance->available_fields |=
+                    PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID |
+                    PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID_SEQUENCE;
+            }
             provenance->picoquic_source_function =
                 PICOQUIC_NATIVE_CLOSE_SOURCE_FUNCTION_DECODE_RETIRE_CONNECTION_ID_FRAME;
             provenance->picoquic_source_line = (uint64_t)__LINE__;
             provenance->available_fields |=
                 PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_RETIRE_SEQUENCE |
-                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID |
-                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID_SEQUENCE |
                 PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_SOURCE_FUNCTION |
                 PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_SOURCE_LINE;
         }
@@ -6820,8 +6867,25 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
     picoquic_packet_context_enum pc = picoquic_context_from_epoch(epoch);
     picoquic_packet_data_t packet_data;
     uint64_t local_error_before_decode = cnx->local_error;
+    picoquic_connection_id_t arrival_packet_destination_cid;
+    uint64_t arrival_packet_destination_cid_sequence = 0;
+    int arrival_packet_destination_cid_sequence_is_exact = 0;
+    const uint64_t* protected_arrival_cid_sequence = NULL;
 
     memset(&packet_data, 0, sizeof(packet_data));
+
+    /* Snapshot the RFC 9000 section 19.16 referent before any decoded frame
+     * can mutate the path tuple's local-CID association. This is deliberately
+     * independent of close provenance. */
+    if (epoch == picoquic_epoch_1rtt && received_data != NULL &&
+        picoquic_get_arrival_packet_destination_cid(cnx,
+            received_data->data, sizeof(received_data->data),
+            bytes, bytes_maxsize, &arrival_packet_destination_cid,
+            &arrival_packet_destination_cid_sequence,
+            &arrival_packet_destination_cid_sequence_is_exact) == 0 &&
+        arrival_packet_destination_cid_sequence_is_exact) {
+        protected_arrival_cid_sequence = &arrival_packet_destination_cid_sequence;
+    }
 
     /* Retain the exact received-packet context while it is still available.
      * The record is committed only if this decode produces a terminal source;
@@ -7016,7 +7080,8 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
                 break;
             case picoquic_frame_type_retire_connection_id:
                 /* the old code point for ACK frames, but this is taken care of in the ACK tests above */
-                bytes = picoquic_decode_retire_connection_id_frame(cnx, bytes, bytes_max, path_x, 0);
+                bytes = picoquic_decode_retire_connection_id_frame(cnx, bytes, bytes_max,
+                    path_x, 0, protected_arrival_cid_sequence);
                 ack_needed = 1;
                 break;
             case picoquic_frame_type_handshake_done:
@@ -7092,7 +7157,8 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
                             ack_needed = 1;
                             break;
                         case picoquic_frame_type_path_retire_connection_id:
-                            bytes = picoquic_decode_retire_connection_id_frame(cnx, bytes0, bytes_max, path_x, 1);
+                            bytes = picoquic_decode_retire_connection_id_frame(cnx, bytes0, bytes_max,
+                                path_x, 1, protected_arrival_cid_sequence);
                             ack_needed = 1;
                             break;
                         case picoquic_frame_type_bdp:

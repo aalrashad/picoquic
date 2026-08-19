@@ -7708,13 +7708,165 @@ int cnxid_renewal_test(void)
  * and verify that the server will refill the stash of 
  * connection ID.
  */
+static int t129_retire_cnxid_arrival_dcid_case(uint64_t retired_sequence,
+    int arrival_is_measurable, int decoder_cid_is_available,
+    int expect_protocol_violation)
+{
+    picoquic_connection_id_t sequence_one_cid = {
+        { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 }, 8 };
+    picoquic_connection_id_t decoder_associated_cid = {
+        { 0xa2, 0x7b, 0x4d, 0xf6, 0x7e, 0xfe, 0x1f, 0xe7 }, 8 };
+    picoquic_connection_id_t arrival_packet_cid = {
+        { 0x1b, 0x01, 0x1d, 0x8f, 0x56, 0x41, 0x92, 0x29 }, 8 };
+    uint64_t simulated_time = 0;
+    struct sockaddr_in saddr;
+    picoquic_quic_t* quic = NULL;
+    picoquic_cnx_t* cnx = NULL;
+    picoquic_local_cnxid_t* sequence_one = NULL;
+    picoquic_local_cnxid_t* decoder_local_cid = NULL;
+    picoquic_local_cnxid_t* arrival_local_cid = NULL;
+    picoquic_stream_data_node_t received_data;
+    picoquic_local_cnxid_t* lookup_cid = NULL;
+    uint8_t* frame;
+    int decode_ret;
+    int ret = 0;
+
+    memset(&saddr, 0, sizeof(saddr));
+    saddr.sin_family = AF_INET;
+    saddr.sin_port = 1000;
+    memset(&received_data, 0, sizeof(received_data));
+
+    quic = picoquic_create(8, NULL, NULL, NULL, NULL, NULL,
+        NULL, NULL, NULL, NULL, simulated_time,
+        &simulated_time, NULL, NULL, 0);
+    if (quic == NULL) {
+        ret = -1;
+    }
+    else {
+        cnx = picoquic_create_cnx(quic,
+            picoquic_null_connection_id, picoquic_null_connection_id,
+            (struct sockaddr*)&saddr, simulated_time, 0,
+            "t129-retire-cid.example", "t129-retire-cid", 1);
+        if (cnx == NULL) {
+            ret = -1;
+        }
+    }
+
+    if (ret == 0) {
+        sequence_one = picoquic_create_local_cnxid(cnx, 0,
+            &sequence_one_cid, simulated_time);
+        decoder_local_cid = picoquic_create_local_cnxid(cnx, 0,
+            &decoder_associated_cid, simulated_time);
+        arrival_local_cid = picoquic_create_local_cnxid(cnx, 0,
+            &arrival_packet_cid, simulated_time);
+        if (sequence_one == NULL || decoder_local_cid == NULL || arrival_local_cid == NULL ||
+            sequence_one->sequence != 1 || decoder_local_cid->sequence != 2 ||
+            arrival_local_cid->sequence != 3) {
+            DBG_PRINTF("T129 CID sequence setup failed: %" PRIu64 "/%" PRIu64 "/%" PRIu64,
+                (sequence_one == NULL) ? UINT64_MAX : sequence_one->sequence,
+                (decoder_local_cid == NULL) ? UINT64_MAX : decoder_local_cid->sequence,
+                (arrival_local_cid == NULL) ? UINT64_MAX : arrival_local_cid->sequence);
+            ret = -1;
+        }
+    }
+
+    if (ret == 0) {
+        /* Reproduce the measured defect shape: the mutable tuple association
+         * is sequence 2 while the carrying packet's exact destination CID is
+         * sequence 3. Packet number 4389 is encoded as a four-byte PN. */
+        cnx->path[0]->first_tuple->p_local_cnxid =
+            (decoder_cid_is_available) ? decoder_local_cid : NULL;
+        received_data.data[0] = 0x43;
+        memcpy(received_data.data + 1, arrival_packet_cid.id, arrival_packet_cid.id_len);
+        received_data.data[9] = 0x00;
+        received_data.data[10] = 0x00;
+        received_data.data[11] = 0x11;
+        received_data.data[12] = 0x25;
+        frame = received_data.data + 13;
+        frame[0] = picoquic_frame_type_retire_connection_id;
+        frame[1] = (uint8_t)retired_sequence;
+        received_data.bytes = received_data.data;
+        received_data.length = 15;
+        cnx->cnx_state = picoquic_state_ready;
+
+        decode_ret = picoquic_decode_frames(cnx, cnx->path[0], frame, 2,
+            arrival_is_measurable ? &received_data : NULL,
+            picoquic_epoch_1rtt, NULL, NULL, 4389, 0, simulated_time);
+
+        if (expect_protocol_violation) {
+            if (decode_ret != PICOQUIC_ERROR_DETECTED ||
+                cnx->local_error != PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION ||
+                cnx->offending_frame_type != picoquic_frame_type_retire_connection_id) {
+                DBG_PRINTF("T129 genuine/fail-closed self-retirement was not enforced: ret=%d error=%" PRIu64 " frame=%" PRIu64,
+                    decode_ret, cnx->local_error, cnx->offending_frame_type);
+                ret = -1;
+            }
+            else if (!decoder_cid_is_available &&
+                ((cnx->native_close_provenance_v2.available_fields &
+                    PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID) != 0 ||
+                (cnx->native_close_provenance_v2.available_fields &
+                    PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID_SEQUENCE) != 0)) {
+                DBG_PRINTF("%s", "T129 absent decoder CID was projected as available");
+                ret = -1;
+            }
+        }
+        else if (decode_ret != 0 || cnx->local_error != 0 ||
+            picoquic_cnx_by_id(quic, decoder_associated_cid, &lookup_cid) != NULL ||
+            lookup_cid != NULL ||
+            picoquic_find_local_cnxid(cnx, 0, &decoder_associated_cid) != NULL ||
+            cnx->path[0]->first_tuple->p_local_cnxid == decoder_local_cid ||
+            picoquic_cnx_by_id(quic, arrival_packet_cid, &lookup_cid) != cnx ||
+            lookup_cid != arrival_local_cid) {
+            DBG_PRINTF("T129 lawful non-arrival retirement failed: ret=%d error=%" PRIu64,
+                decode_ret, cnx->local_error);
+            ret = -1;
+        }
+    }
+
+    if (cnx != NULL) {
+        picoquic_delete_cnx(cnx);
+    }
+    if (quic != NULL) {
+        picoquic_free(quic);
+    }
+    return ret;
+}
+
+static int t129_retire_cnxid_arrival_dcid_regression(void)
+{
+    int ret = t129_retire_cnxid_arrival_dcid_case(2, 1, 1, 0);
+
+    if (ret == 0) {
+        ret = t129_retire_cnxid_arrival_dcid_case(3, 1, 1, 1);
+    }
+    if (ret == 0) {
+        ret = t129_retire_cnxid_arrival_dcid_case(2, 0, 1, 1);
+    }
+    if (ret == 0) {
+        ret = t129_retire_cnxid_arrival_dcid_case(3, 1, 0, 1);
+    }
+    if (ret == 0) {
+        printf("T129_S1_FALSE_0XA_REPAIRED=PASS\n");
+        printf("T129_S3_VALID_0XA_ENFORCEMENT=PASS\n");
+        printf("T129_UNMEASURABLE_ARRIVAL_DCID_FAILS_CLOSED=PASS\n");
+        printf("T129_STALE_LOCAL_CID_CANNOT_ATTACH=PASS\n");
+        printf("T129_NULL_DECODER_CID_VALID_0XA_ENFORCED=PASS\n");
+        printf("T129_NULL_DECODER_CID_FIELDS_AVAILABLE=NO\n");
+    }
+    return ret;
+}
+
 int retire_cnxid_test(void)
 {
     uint64_t simulated_time = 0;
     uint64_t loss_mask = 0;
     picoquic_test_tls_api_ctx_t* test_ctx = NULL;
-    int ret = tls_api_init_ctx(&test_ctx, PICOQUIC_INTERNAL_TEST_VERSION_1,
-        PICOQUIC_TEST_SNI, PICOQUIC_TEST_ALPN, &simulated_time, NULL, NULL, 0, 0, 0);
+    int ret = t129_retire_cnxid_arrival_dcid_regression();
+
+    if (ret == 0) {
+        ret = tls_api_init_ctx(&test_ctx, PICOQUIC_INTERNAL_TEST_VERSION_1,
+            PICOQUIC_TEST_SNI, PICOQUIC_TEST_ALPN, &simulated_time, NULL, NULL, 0, 0, 0);
+    }
 
     if (ret == 0) {
         ret = tls_api_connection_loop(test_ctx, &loss_mask, 0, &simulated_time);
