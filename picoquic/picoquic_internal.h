@@ -1253,6 +1253,44 @@ typedef struct st_picoquic_native_close_provenance_v1_t {
     picoquic_connection_id_t remote_cid;
 } picoquic_native_close_provenance_v1_t;
 
+/* T129 adds the two CID identities needed to adjudicate an incoming
+ * RETIRE_CONNECTION_ID violation. The v1 record and accessor remain intact;
+ * this size-checked v2 record embeds a v1 snapshot and appends only evidence
+ * fields. An absent exact-sequence bit is never replaced by tuple state. */
+#define PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V2 2
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_RETIRE_SEQUENCE (1ull << 0)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID (1ull << 1)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID_SEQUENCE (1ull << 2)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID_SEQUENCE_STATE (1ull << 3)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID (1ull << 4)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID_SEQUENCE (1ull << 5)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_CLOSE_TIMESTAMP (1ull << 6)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_SOURCE_FUNCTION (1ull << 7)
+#define PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_SOURCE_LINE (1ull << 8)
+
+#define PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_UNKNOWN 0
+#define PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_EXACT 1
+#define PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_UNRESOLVED 2
+
+#define PICOQUIC_NATIVE_CLOSE_SOURCE_FUNCTION_UNKNOWN 0
+#define PICOQUIC_NATIVE_CLOSE_SOURCE_FUNCTION_DECODE_RETIRE_CONNECTION_ID_FRAME 1
+
+typedef struct st_picoquic_native_close_provenance_v2_t {
+    uint32_t schema_version;
+    uint32_t struct_size;
+    uint64_t available_fields;
+    picoquic_native_close_provenance_v1_t v1;
+    uint64_t retire_connection_id_sequence;
+    picoquic_connection_id_t arrival_packet_destination_cid;
+    uint64_t arrival_packet_destination_cid_sequence;
+    uint64_t arrival_packet_destination_cid_sequence_state;
+    picoquic_connection_id_t decoder_associated_local_cid;
+    uint64_t decoder_associated_local_cid_sequence;
+    uint64_t close_timestamp;
+    uint64_t picoquic_source_function;
+    uint64_t picoquic_source_line;
+} picoquic_native_close_provenance_v2_t;
+
 /*
 * Per connection context.
 */
@@ -1392,6 +1430,7 @@ typedef struct st_picoquic_cnx_t {
     uint64_t offending_frame_type;
     char * remote_error_reason;
     picoquic_native_close_provenance_v1_t native_close_provenance;
+    picoquic_native_close_provenance_v2_t native_close_provenance_v2;
     uint8_t native_close_provenance_committed;
     uint16_t retry_token_length;
     uint8_t * retry_token;
@@ -2176,6 +2215,12 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
     int epoch, struct sockaddr* addr_from, struct sockaddr* addr_to, uint64_t pn64, int path_is_not_allocated, uint64_t current_time);
 int picoquic_get_native_close_provenance_v1(picoquic_cnx_t* cnx,
     picoquic_native_close_provenance_v1_t* provenance, size_t provenance_size);
+int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
+    const uint8_t* packet_bytes, size_t packet_capacity,
+    const uint8_t* frame_bytes, size_t frame_size,
+    picoquic_native_close_provenance_v2_t* provenance);
+int picoquic_get_native_close_provenance_v2(picoquic_cnx_t* cnx,
+    picoquic_native_close_provenance_v2_t* provenance, size_t provenance_size);
 const uint8_t* picoquic_parse_observed_address_frame(const uint8_t* bytes, const uint8_t* bytes_max,
     uint64_t ftype, uint64_t* sequence, const uint8_t** addr, uint16_t* port);
 uint8_t* picoquic_format_observed_address_frame(

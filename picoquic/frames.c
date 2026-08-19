@@ -895,6 +895,65 @@ const uint8_t* picoquic_parse_retire_connection_id_frame(const uint8_t* bytes, c
     return bytes;
 }
 
+int picoquic_capture_native_close_arrival_cid_v2(picoquic_cnx_t* cnx,
+    const uint8_t* packet_bytes, size_t packet_capacity,
+    const uint8_t* frame_bytes, size_t frame_size,
+    picoquic_native_close_provenance_v2_t* provenance)
+{
+    uintptr_t packet_start;
+    uintptr_t frame_start;
+    size_t frame_offset;
+    uint8_t cid_length;
+    picoquic_local_cnxid_t* exact_local_cid = NULL;
+
+    if (cnx == NULL || cnx->quic == NULL || packet_bytes == NULL ||
+        frame_bytes == NULL || provenance == NULL) {
+        return -1;
+    }
+
+    packet_start = (uintptr_t)packet_bytes;
+    frame_start = (uintptr_t)frame_bytes;
+    if (frame_start < packet_start) {
+        return -1;
+    }
+    frame_offset = (size_t)(frame_start - packet_start);
+    cid_length = cnx->quic->local_cnxid_length;
+    if (packet_capacity > PICOQUIC_MAX_PACKET_SIZE ||
+        frame_offset > packet_capacity || frame_size > packet_capacity - frame_offset ||
+        cid_length > PICOQUIC_CONNECTION_ID_MAX_SIZE ||
+        frame_offset < (size_t)1 + cid_length || (packet_bytes[0] & 0x80) != 0) {
+        return -1;
+    }
+
+    memset(&provenance->arrival_packet_destination_cid, 0,
+        sizeof(provenance->arrival_packet_destination_cid));
+    provenance->arrival_packet_destination_cid.id_len = cid_length;
+    if (cid_length > 0) {
+        memcpy(provenance->arrival_packet_destination_cid.id,
+            packet_bytes + 1, cid_length);
+    }
+    provenance->arrival_packet_destination_cid_sequence_state =
+        PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_UNRESOLVED;
+    provenance->available_fields |=
+        PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID |
+        PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID_SEQUENCE_STATE;
+
+    if (cid_length > 0 &&
+        picoquic_cnx_by_id(cnx->quic,
+            provenance->arrival_packet_destination_cid, &exact_local_cid) == cnx &&
+        exact_local_cid != NULL &&
+        picoquic_compare_connection_id(&exact_local_cid->cnx_id,
+            &provenance->arrival_packet_destination_cid) == 0) {
+        provenance->arrival_packet_destination_cid_sequence = exact_local_cid->sequence;
+        provenance->arrival_packet_destination_cid_sequence_state =
+            PICOQUIC_NATIVE_CLOSE_CID_SEQUENCE_STATE_EXACT;
+        provenance->available_fields |=
+            PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_ARRIVAL_DESTINATION_CID_SEQUENCE;
+    }
+
+    return 0;
+}
+
 const uint8_t* picoquic_decode_retire_connection_id_frame(picoquic_cnx_t* cnx, const uint8_t* bytes, const uint8_t* bytes_max,
     picoquic_path_t* path_x, int is_mp)
 {
@@ -916,6 +975,30 @@ const uint8_t* picoquic_decode_retire_connection_id_frame(picoquic_cnx_t* cnx, c
         (!is_mp || path_x->unique_path_id == unique_path_id) &&
         sequence == path_x->first_tuple->p_local_cnxid->sequence) {
         /* Cannot delete the path through which it arrives */
+        if (!cnx->native_close_provenance_committed) {
+            picoquic_native_close_provenance_v2_t* provenance =
+                &cnx->native_close_provenance_v2;
+            if (provenance->schema_version != PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V2 ||
+                provenance->struct_size != sizeof(*provenance)) {
+                memset(provenance, 0, sizeof(*provenance));
+                provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V2;
+                provenance->struct_size = (uint32_t)sizeof(*provenance);
+            }
+            provenance->retire_connection_id_sequence = sequence;
+            provenance->decoder_associated_local_cid =
+                path_x->first_tuple->p_local_cnxid->cnx_id;
+            provenance->decoder_associated_local_cid_sequence =
+                path_x->first_tuple->p_local_cnxid->sequence;
+            provenance->picoquic_source_function =
+                PICOQUIC_NATIVE_CLOSE_SOURCE_FUNCTION_DECODE_RETIRE_CONNECTION_ID_FRAME;
+            provenance->picoquic_source_line = (uint64_t)__LINE__;
+            provenance->available_fields |=
+                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_RETIRE_SEQUENCE |
+                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID |
+                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_DECODER_LOCAL_CID_SEQUENCE |
+                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_SOURCE_FUNCTION |
+                PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_SOURCE_LINE;
+        }
         picoquic_connection_error_ex(cnx, PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION,
             (is_mp) ? picoquic_frame_type_path_retire_connection_id : picoquic_frame_type_retire_connection_id,
             "Cannot delete path through which packet arrives");
@@ -4408,6 +4491,27 @@ int picoquic_get_native_close_provenance_v1(picoquic_cnx_t* cnx,
     return 0;
 }
 
+int picoquic_get_native_close_provenance_v2(picoquic_cnx_t* cnx,
+    picoquic_native_close_provenance_v2_t* provenance, size_t provenance_size)
+{
+    if (cnx == NULL || provenance == NULL ||
+        provenance_size != sizeof(picoquic_native_close_provenance_v2_t)) {
+        return -1;
+    }
+
+    if (cnx->native_close_provenance_committed) {
+        memcpy(provenance, &cnx->native_close_provenance_v2, sizeof(*provenance));
+    }
+    else {
+        memset(provenance, 0, sizeof(*provenance));
+    }
+    provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V2;
+    provenance->struct_size = (uint32_t)sizeof(*provenance);
+
+    return picoquic_get_native_close_provenance_v1(cnx,
+        &provenance->v1, sizeof(provenance->v1));
+}
+
 /*
  * Application close frame
  */
@@ -6726,9 +6830,17 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
     if (!cnx->native_close_provenance_committed) {
         picoquic_native_close_provenance_v1_t* provenance =
             &cnx->native_close_provenance;
+        picoquic_native_close_provenance_v2_t* provenance_v2 =
+            &cnx->native_close_provenance_v2;
         memset(provenance, 0, sizeof(*provenance));
+        memset(provenance_v2, 0, sizeof(*provenance_v2));
         provenance->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V1;
         provenance->struct_size = (uint32_t)sizeof(*provenance);
+        provenance_v2->schema_version = PICOQUIC_NATIVE_CLOSE_PROVENANCE_SCHEMA_V2;
+        provenance_v2->struct_size = (uint32_t)sizeof(*provenance_v2);
+        provenance_v2->close_timestamp = current_time;
+        provenance_v2->available_fields |=
+            PICOQUIC_NATIVE_CLOSE_V2_AVAILABLE_CLOSE_TIMESTAMP;
         provenance->offending_packet_number = pn64;
         provenance->available_fields |=
             PICOQUIC_NATIVE_CLOSE_AVAILABLE_OFFENDING_PACKET;
@@ -6761,6 +6873,11 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
             picoquic_store_addr(&provenance->peer_address, addr_from);
             provenance->available_fields |=
                 PICOQUIC_NATIVE_CLOSE_AVAILABLE_PEER_ADDRESS;
+        }
+        if (epoch == picoquic_epoch_1rtt && received_data != NULL) {
+            (void)picoquic_capture_native_close_arrival_cid_v2(cnx,
+                received_data->data, sizeof(received_data->data),
+                bytes, bytes_maxsize, provenance_v2);
         }
     }
 
