@@ -1171,6 +1171,29 @@ int picoquic_set_first_if_index(picoquic_cnx_t* cnx, unsigned long if_index);
 */
 int picoquic_get_path_addr(picoquic_cnx_t* cnx, uint64_t unique_path_id, int local, struct sockaddr_storage* addr);
 
+/* BOLT_PER_PATH_IF_INDEX_V1.
+ *
+ * Read the OS interface index currently associated with one specific path,
+ * identified by the same `unique_path_id` used by picoquic_get_path_addr and
+ * picoquic_get_path_quality.
+ *
+ * The value is read from the path's current tuple - the SAME tuple that
+ * supplies picoquic_get_path_addr's local address - so the pair
+ * (local address, interface index) is coherent and cannot be torn across two
+ * different tuples.
+ *
+ * Read-only: no mutation, no allocation, no callback.
+ *
+ * Return semantics, deliberately NOT the same as picoquic_get_path_addr,
+ * which returns 0 for an unknown path without writing its output:
+ *   0   the path exists and *if_index has been written. A written value of 0
+ *       means the path exists but no interface was specified for it, which is
+ *       a different state from "path not found".
+ *  -1   the path is unknown, or has no current tuple, or `if_index` is NULL.
+ *       *if_index is NOT written.
+ */
+int picoquic_get_path_if_index(picoquic_cnx_t* cnx, uint64_t unique_path_id, unsigned long* if_index);
+
 /*
 * The calls to picoquic_get_path_quality takes as argument a structure
 * of type `picoquic_path_quality_t`.

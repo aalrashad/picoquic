@@ -2890,6 +2890,29 @@ int picoquic_set_path_status(picoquic_cnx_t* cnx, uint64_t unique_path_id, picoq
     return ret;
 }
 
+/* BOLT_PER_PATH_IF_INDEX_V1 - see picoquic.h for the contract. */
+int picoquic_get_path_if_index(picoquic_cnx_t* cnx, uint64_t unique_path_id, unsigned long* if_index)
+{
+    int ret = -1;
+    int path_id;
+
+    if (cnx == NULL || if_index == NULL) {
+        return -1;
+    }
+    PICOQUIC_THREAD_CHECK(cnx->quic);
+    path_id = picoquic_get_path_id_from_unique(cnx, unique_path_id);
+    if (path_id >= 0) {
+        picoquic_path_t* path_x = cnx->path[path_id];
+        if (path_x != NULL && path_x->first_tuple != NULL) {
+            /* Same tuple picoquic_get_path_addr reads, so the address and the
+             * interface index always describe the same association. */
+            *if_index = path_x->first_tuple->if_index;
+            ret = 0;
+        }
+    }
+    return ret;
+}
+
 int picoquic_get_path_addr(picoquic_cnx_t* cnx, uint64_t unique_path_id, int local, struct sockaddr_storage* addr)
 {
     int ret = 0;
