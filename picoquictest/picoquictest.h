@@ -102,6 +102,7 @@ int tls_api_retry_test(void);
 int tls_api_retry_large_test(void);
 int ackrange_test(void);
 int ack_of_ack_test(void);
+int ack_path_lineage_test(void);
 int ack_disorder_test(void);
 int ack_horizon_test(void);
 int tls_api_two_connections_test(void);

@@ -3179,8 +3179,11 @@ void picoquic_record_ack_packet_data(picoquic_packet_data_t* packet_data, picoqu
 void process_decoded_packet_data(picoquic_cnx_t* cnx, picoquic_path_t * path_x,
     int epoch, int pc, uint64_t current_time, picoquic_packet_data_t* packet_data)
 {
+    /* ACK frames may arrive on a path other than the acknowledged send path. */
+    (void)path_x;
     for (int i = 0; i < packet_data->nb_path_ack; i++) {
-        uint64_t lost_before_ack = path_x->total_bytes_lost;
+        picoquic_path_t* acked_path = packet_data->path_ack[i].acked_path;
+        uint64_t lost_before_ack = acked_path->total_bytes_lost;
         uint64_t loss_ranges_before_ack = packet_data->path_ack[i].acked_path->nb_loss_ranges_found;
         uint64_t nb_bytes_newly_lost = 0;
 
@@ -3197,8 +3200,8 @@ void process_decoded_packet_data(picoquic_cnx_t* cnx, picoquic_path_t * path_x,
             (packet_data->last_time_stamp_received == 0) ? current_time : packet_data->last_time_stamp_received);
 
         if (epoch == picoquic_epoch_1rtt && cnx->cnx_state >= picoquic_state_client_ready_start) {
-            picoquic_queue_retransmit_on_ack(cnx, path_x, current_time);
-            nb_bytes_newly_lost = path_x->total_bytes_lost - lost_before_ack;
+            picoquic_queue_retransmit_on_ack(cnx, acked_path, current_time);
+            nb_bytes_newly_lost = acked_path->total_bytes_lost - lost_before_ack;
         }
         if (cnx->congestion_alg != NULL && packet_data->path_ack[i].acked_path->rtt_sample > 0) {
             picoquic_per_ack_state_t ack_state = { 0 };
@@ -3210,7 +3213,7 @@ void process_decoded_packet_data(picoquic_cnx_t* cnx, picoquic_path_t * path_x,
             ack_state.nb_bytes_newly_lost = nb_bytes_newly_lost;
             ack_state.nb_loss_ranges_newly_lost = packet_data->path_ack[i].acked_path->nb_loss_ranges_found - loss_ranges_before_ack;
             if (cnx->cnx_state == picoquic_state_ready) {
-                ack_state.nb_bytes_lost_since_packet_sent = path_x->total_bytes_lost - packet_data->path_ack[i].lost_prior;
+                ack_state.nb_bytes_lost_since_packet_sent = acked_path->total_bytes_lost - packet_data->path_ack[i].lost_prior;
             }
             else {
                 /* the count of lost bytes is very unreliable before the handshake completes.
@@ -3220,7 +3223,7 @@ void process_decoded_packet_data(picoquic_cnx_t* cnx, picoquic_path_t * path_x,
                  */
                 ack_state.nb_bytes_lost_since_packet_sent = nb_bytes_newly_lost;
             }
-            ack_state.nb_bytes_delivered_since_packet_sent = path_x->delivered - packet_data->path_ack[i].delivered_prior;
+            ack_state.nb_bytes_delivered_since_packet_sent = acked_path->delivered - packet_data->path_ack[i].delivered_prior;
             ack_state.inflight_prior = packet_data->path_ack[i].inflight_prior;
             ack_state.is_app_limited = packet_data->path_ack[i].rs_is_path_limited;
             ack_state.is_cwnd_limited = packet_data->path_ack[i].rs_is_cwnd_limited;

@@ -227,3 +227,73 @@ int ack_of_ack_test(void)
 
     return ret;
 }
+
+/* ACK counters belong to the acknowledged send path even when the ACK arrives
+ * on another path. Observe the real producer and forward unchanged to real BBR. */
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "picoquic_bbr.h"
+extern void picoquic_record_ack_packet_data(picoquic_packet_data_t*, picoquic_packet_t*);
+extern void process_decoded_packet_data(picoquic_cnx_t*, picoquic_path_t*, int, int, uint64_t, picoquic_packet_data_t*);
+static picoquic_per_ack_state_t captured;
+static picoquic_path_t* notified_path;
+static unsigned int notifications;
+static void observe_then_real_bbr(picoquic_cnx_t* cnx, picoquic_path_t* path,
+    picoquic_congestion_notification_t event, picoquic_per_ack_state_t* ack, uint64_t now) {
+    if (event == picoquic_congestion_notification_acknowledgement) {
+        captured = *ack; notified_path = path; notifications++;
+    }
+    picoquic_bbr_algorithm->alg_notify(cnx, path, event, ack, now);
+}
+static int ack_path_lineage_case(int cross_path) {
+    picoquic_quic_t* quic = calloc(1, sizeof(*quic));
+    picoquic_cnx_t* cnx = calloc(1, sizeof(*cnx));
+    picoquic_path_t* paths[2] = {calloc(1, sizeof(picoquic_path_t)), calloc(1, sizeof(picoquic_path_t))};
+    if (!quic || !cnx || !paths[0] || !paths[1]) return 90;
+    quic->use_predictable_random = 1;
+    cnx->quic = quic; cnx->path = paths; cnx->nb_paths = 2;
+    cnx->is_multipath_enabled = 1; cnx->client_mode = 1; cnx->cnx_state = picoquic_state_ready;
+    picoquic_congestion_algorithm_t observed_bbr = *picoquic_bbr_algorithm;
+    observed_bbr.alg_notify = observe_then_real_bbr; cnx->congestion_alg = &observed_bbr;
+    for (int i = 0; i < 2; i++) {
+        paths[i]->cnx = cnx; paths[i]->send_mtu = 1500; paths[i]->cwin = 12000;
+        paths[i]->rtt_is_initialized = 1; paths[i]->rtt_sample = 50000;
+        paths[i]->rtt_min = 50000; paths[i]->smoothed_rtt = 50000;
+        paths[i]->retransmit_timer = 150000; paths[i]->pkt_ctx.highest_acknowledged = 10;
+        observed_bbr.alg_init(paths[i], NULL, 1000);
+    }
+    // Two ordinary independent path counters; no wrapped or absurd input is assigned.
+    paths[0]->delivered = cross_path == 2 ? 200000 : 2000;
+    paths[0]->total_bytes_lost = cross_path == 2 ? 5000 : 0;
+    paths[1]->delivered = 100000; paths[1]->total_bytes_lost = 2000;
+    picoquic_packet_t packet = {0};
+    packet.send_path = paths[1]; packet.send_time = 100000; packet.length = 1000;
+    packet.delivered_prior = 99000; packet.delivered_time_prior = 90000;
+    packet.delivered_sent_prior = 85000; packet.lost_prior = 1000; packet.inflight_prior = 6000;
+    packet.delivered_app_limited = 1; packet.sent_cwin_limited = 0;
+    picoquic_packet_data_t data = {0};
+    picoquic_record_ack_packet_data(&data, &packet);
+    if (data.nb_path_ack != 1 || data.path_ack[0].acked_path != paths[1]) return 91;
+    memset(&captured, 0, sizeof(captured)); notifications = 0; notified_path = NULL;
+    process_decoded_packet_data(cnx, paths[cross_path ? 0 : 1], picoquic_epoch_1rtt,
+        picoquic_packet_context_application, 150000, &data);
+    int valid = notifications == 1 && notified_path == paths[1]
+        && captured.nb_bytes_delivered_since_packet_sent == 1000
+        && captured.nb_bytes_lost_since_packet_sent == 1000;
+    printf("NATIVE_ACK_PRODUCER cross_path=%d notifications=%u acked_path_match=%d expected_delivered=1000 actual_delivered=%" PRIu64
+        " expected_lost=1000 actual_lost=%" PRIu64 " app_limited=%u native_cwnd=%" PRIu64 " native_bandwidth=%" PRIu64 " native_pacing=%" PRIu64 " valid=%d\n",
+        cross_path, notifications, notified_path == paths[1], captured.nb_bytes_delivered_since_packet_sent,
+        captured.nb_bytes_lost_since_packet_sent, captured.is_app_limited,
+        paths[1]->cwin, paths[1]->bandwidth_estimate, paths[1]->pacing.rate, valid);
+    for (int i = 0; i < 2; i++) { observed_bbr.alg_delete(paths[i]); free(paths[i]); }
+    free(cnx); free(quic); return valid ? 0 : 1;
+}
+int ack_path_lineage_test(void)
+{
+    int same = ack_path_lineage_case(0);
+    int cross_below = ack_path_lineage_case(1);
+    int cross_above = ack_path_lineage_case(2);
+    return same != 0 ? same : (cross_below != 0 ? cross_below : cross_above);
+}
