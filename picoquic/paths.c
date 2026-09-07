@@ -382,6 +382,7 @@ void picoquic_sort_available_paths(picoquic_cnx_t* cnx, uint64_t current_time, u
     int data_path_cwin = -1;
     int data_path_pacing = -1;
     uint64_t pacing_time_next = UINT64_MAX;
+    uint64_t datagram_pacing_time_next = UINT64_MAX;
     uint64_t last_sent_pacing = UINT64_MAX;
     uint64_t last_sent_cwin = UINT64_MAX;
     int i_min_rtt = -1;
@@ -412,7 +413,8 @@ void picoquic_sort_available_paths(picoquic_cnx_t* cnx, uint64_t current_time, u
         /* Find the best path authorized by pacing and then by congestion control,
          * taking into account affinity, datagrams, etc.
          */
-        if (picoquic_is_sending_authorized_by_pacing(cnx, path_x, current_time, &pacing_time_next)) {
+        uint64_t path_pacing_time_next = UINT64_MAX;
+        if (picoquic_is_sending_authorized_by_pacing(cnx, path_x, current_time, &path_pacing_time_next)) {
             if (path_x->last_sent_time < last_sent_pacing) {
                 last_sent_pacing = path_x->last_sent_time;
                 data_path_pacing = path_index;
@@ -444,7 +446,21 @@ void picoquic_sort_available_paths(picoquic_cnx_t* cnx, uint64_t current_time, u
         }
         else {
             path_x->paced++;
+            if ((path_x->is_datagram_ready || cnx->is_datagram_ready) &&
+                path_pacing_time_next < datagram_pacing_time_next) {
+                datagram_pacing_time_next = path_pacing_time_next;
+            }
         }
+        if (path_pacing_time_next < pacing_time_next) {
+            pacing_time_next = path_pacing_time_next;
+        }
+    }
+    /* An idle alternative may be pacing-ready yet produce no packet. Preserve
+     * the pending DATAGRAM path's refill wake even when that alternative wins.
+     * Selection and pacing authorization remain unchanged. */
+    if (datagram_pacing_time_next < *next_wake_time) {
+        *next_wake_time = datagram_pacing_time_next;
+        SET_LAST_WAKE(cnx->quic, PICOQUIC_SENDER);
     }
     /* Putting it all together:
      * - fix the nominal ACK path that we erased.
